@@ -38,12 +38,15 @@ if _SCRAPER_ROOT_DIR not in sys.path:
 
 from shared_rules import (
     SAFETY_CENTER_INFO,
+    analyze_quote_contract_caveats,
     build_recommended_folder_name,
     check_special_project_affiliation,
+    compute_quote_expiry,
     extract_req_no,
     extract_special_project_context,
     is_safety_center_case,
     load_shared_app_config,
+    resolve_quote_vat_and_total,
     sanitize_win_name,
 )
 
@@ -77,15 +80,10 @@ class QueueStdout:
 # =================================================================
 # 1. 시스템 및 API 키 세팅 (.env)
 # =================================================================
-load_dotenv()
 _root_env = os.path.join(_SCRAPER_ROOT_DIR, ".env")
 if os.path.exists(_root_env):
     load_dotenv(_root_env)
-
-# 상위 폴더의 .env까지 뒤져서 환경변수 확인
-dev_env = os.path.join(r"C:\PurchasingExtractor_Dev", ".env")
-if os.path.exists(dev_env):
-    load_dotenv(dev_env)
+load_dotenv()
 
 RERP_ID = os.getenv("RERP_ID", "")
 RERP_PW = os.getenv("RERP_PW", "")
@@ -189,14 +187,16 @@ def extract_zip_safe(zip_path, target_dir):
     with zipfile.ZipFile(zip_path, 'r') as zf:
         for member in zf.infolist():
             filename = member.filename
-            try:
-                filename = member.filename.encode('cp437').decode('cp949')
-            except Exception:
+            # UTF-8 플래그(0x800)가 없는 레거시 CP949/EUC-KR ZIP만 재디코딩
+            if not (member.flag_bits & 0x800):
                 try:
-                    filename = member.filename.encode('cp437').decode('euc-kr')
+                    filename = member.filename.encode('cp437').decode('cp949')
                 except Exception:
-                    filename = member.filename
-            
+                    try:
+                        filename = member.filename.encode('cp437').decode('euc-kr')
+                    except Exception:
+                        filename = member.filename
+
             clean_name = os.path.basename(filename)
             if not clean_name: continue
             
@@ -229,13 +229,27 @@ def analyze_folder_documents(folder_path):
     today_str = time.strftime('%Y-%m-%d')
 
     contents = [
-        f"🚨 [기준일] 오늘 날짜는 {today_str}입니다. 만료일자 계산 시 참고하세요.\n"
-        "분석 후 반드시 아래 형태의 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 텍스트를 넣지 마.\n"
+        f"🚨 [기준일] 오늘 날짜는 {today_str}입니다.\n"
+        "첨부된 문서 전체(상단 표뿐 아니라 하단 비고·특이사항·각주·작은 글씨 안내문까지 빠짐없이)를 읽고, 반드시 아래 형태의 순수 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 텍스트를 넣지 마.\n"
+        "- 유효기간은 상단 칸이 없더라도 하단 비고의 '발행일로부터 며칠 유효' 같은 문장을 임의 계산하지 말고 '유효기간문구'에 원문 그대로 적어라(없으면 빈칸).\n"
+        "- 부가세 별도 견적서는 문서 숫자를 그대로 적고 '부가세별도여부'를 '별도'로 표시하라(시스템이 자동 환산함).\n"
+        "- 납기, 선금/선급금, 금액변동(환율·운송·설치비 별도), A/S, 취소불가 등 계약 전 알아야 할 모든 특이사항을 '계약특이사항_목록'과 '비고_원문'에 빠짐없이 담아라.\n"
         "{\n"
         '  "비교견적리스트": [ {"업체명": "A업체", "사업자번호": "123-45-67890", "제출금액": 10000} ],\n'
         '  "최저가판단과정": "가장 금액이 낮은 업체를 최종 선정한 과정 요약",\n'
         '  "수신자명확인": "모든 견적서 수신자가 \'세종대학교 산학협력단\' 명의가 맞으면 \'예\', 아니면 사유",\n'
-        '  "만료일자": "유효기간 만료일자를 YYYY-MM-DD 형식으로 기재",\n'
+        '  "발행일자": "최저가 견적서 발행일자 (YYYY-MM-DD)",\n'
+        '  "유효기간문구": "상단/하단 비고 포함 유효기간 문구 원문 그대로 (없으면 빈칸)",\n'
+        '  "만료일자": "명시된 만료일이 있으면 YYYY-MM-DD, 없으면 빈칸",\n'
+        '  "부가세별도여부": "포함 | 별도 | 면세/영세 | 미기재",\n'
+        '  "공급가액": 0,\n'
+        '  "부가세": 0,\n'
+        '  "총금액": 0,\n'
+        '  "납기조건": "납기·제작·수입 소요기간 (없으면 빈칸)",\n'
+        '  "결제조건": "선금/선급금/계약금/입금조건 (없으면 빈칸)",\n'
+        '  "금액변동조건": "환율변동/운송·설치비 별도 등 금액 변동 소지 문구 (없으면 빈칸)",\n'
+        '  "계약특이사항_목록": ["계약 체결 전 알아야 할 특이사항 항목별 정리"],\n'
+        '  "비고_원문": "견적서 하단 비고·특이사항·안내문 원문 전체",\n'
         '  "동일규격확인": "복수 견적서 간 동일 물품이면 \'예\', 다르면 사유, 1장이면 \'단일견적\'",\n'
         '  "사업자일치여부": "최저가 견적서와 사업자등록증 상 정보 일치 여부",\n'
         '  "업체명": "첨부된 사업자등록증 상의 \'법인명(단체명)\' 또는 \'상호\'를 최우선으로 추출 (사업자등록증이 없는 경우 견적서의 상호명)",\n'
@@ -244,7 +258,6 @@ def analyze_folder_documents(folder_path):
         '  "담당자": "견적 담당자명",\n'
         '  "연락처": "담당자 연락처",\n'
         '  "이메일": "이메일",\n'
-        '  "총금액": 0,\n'
         '  "품목리스트": [ {"품명": "품명", "수량": 1, "단가": 1000, "금액": 1000} ]\n'
         "}"
     ]
@@ -260,20 +273,59 @@ def analyze_folder_documents(folder_path):
 
     gen_config = types.GenerateContentConfig(response_mime_type="application/json")
     
-    # 3단계 폴백 체인 (3.5-flash-lite -> 3.8-flash -> 2.5-flash)
-    for model_name in ["gemini-2.5-flash"]:
+    # 다단 모델 폴백 체인 (웹 앱 1_구매추출기.py와 모델 체인 동기화 + 에러 원인 로그 출력)
+    model_chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
+    last_err = None
+    for model_name in model_chain:
         try:
             resp = ai_client.models.generate_content(model=model_name, contents=contents, config=gen_config)
             text = (resp.text or "").strip()
-            # JSON 파싱
+            text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.IGNORECASE)
+            text = re.sub(r'\s*```$', '', text)
             data = json.loads(text)
-            extracted_vendor = data.get("업체명", "").strip()
+            if isinstance(data, list) and data:
+                data = data[0]
+            if isinstance(data, dict):
+                raw_caveats = data.get("계약특이사항_목록") or []
+                if isinstance(raw_caveats, str):
+                    raw_caveats = [raw_caveats] if raw_caveats.strip() else []
+                notes_blob = "\n".join([
+                    str(data.get("금액변동조건") or ""),
+                    str(data.get("납기조건") or ""),
+                    str(data.get("결제조건") or ""),
+                    *[str(c) for c in raw_caveats],
+                    str(data.get("비고_원문") or ""),
+                ]).strip()
+                exp_info = compute_quote_expiry(
+                    data.get("발행일자", ""),
+                    data.get("유효기간문구", "") or data.get("만료일자", ""),
+                    notes_text=notes_blob,
+                )
+                data["만료일자"] = exp_info["expiry_date"]
+                if exp_info.get("source_text"):
+                    data["유효기간문구"] = exp_info["source_text"]
+                vat_info = resolve_quote_vat_and_total(
+                    supply=data.get("공급가액", 0),
+                    vat=data.get("부가세", 0),
+                    total=data.get("총금액", 0),
+                    vat_status_str=data.get("부가세별도여부", ""),
+                    notes_text=notes_blob,
+                )
+                data["부가세별도여부"] = vat_info["vat_status"]
+                data["표기총금액"] = vat_info["stated_total"]
+                data["부가세자동가산여부"] = vat_info["vat_added"]
+                data["가산부가세액"] = vat_info["added_vat_amt"]
+                if vat_info["final_total"] > 0:
+                    data["총금액"] = vat_info["final_total"]
+            extracted_vendor = str(data.get("업체명", "")).strip()
             print(f"  🎉 [AI 분석 성공 ({model_name})] 최저가 견적 업체 추출: [{extracted_vendor}]")
             return data
-        except Exception:
+        except Exception as e:
+            last_err = e
+            print(f"  [!] {model_name} 분석 실패: {e}")
             continue
 
-    print("  [!] AI 분석 실패 (JSON 파싱 또는 API 오류)")
+    print(f"  [!] AI 분석 전체 실패 (마지막 오류: {last_err})")
     return None
 
 # =================================================================
@@ -319,7 +371,18 @@ def create_notion_summary(ai_data, erp_info):
         lines.append(f"* **규격 동일 여부:** {ai_data.get('동일규격확인', '-')}")
         lines.append(f"* **사업자 일치 여부:** {ai_data.get('사업자일치여부', '-')}")
         lines.append(f"* **최저가 판단 과정:** {ai_data.get('최저가판단과정', '-')}")
-        lines.append(f"* **견적 유효기간 만료일:** {ai_data.get('만료일자', '-')}")
+        exp_disp = ai_data.get('만료일자', '-')
+        if ai_data.get('유효기간문구'):
+            exp_disp = f"{exp_disp} (원문: {ai_data.get('유효기간문구')})"
+        lines.append(f"* **견적 유효기간 만료일:** {exp_disp}")
+        caveats = analyze_quote_contract_caveats(ai_data)
+        if caveats.get("has_any"):
+            lines.append("")
+            lines.append("### ⚠️ 견적서 계약 특이사항")
+            for a in caveats.get("alerts", []):
+                lines.append(f"- {a}")
+            for d in caveats.get("details", []):
+                lines.append(f"- {d}")
     
     return "\n".join(lines)
 

@@ -34,6 +34,7 @@ from shared_rules import (
     KST,
     DEFAULT_SPECIAL_PROJECTS,
     SAFETY_CENTER_INFO,
+    SPLIT_PROCUREMENT_LIMIT_KRW,
     now_kst,
     today_kst,
     parse_krw_amount,
@@ -45,6 +46,21 @@ from shared_rules import (
     build_recommended_folder_name,
     get_accurate_total,
     resolve_request_total_amount,
+    is_valid_business_number,
+    repair_business_number_ocr,
+    is_sejong_iacf_recipient,
+    parse_gemini_api_keys,
+    normalize_req_no as _shared_normalize_req_no,
+    parse_record_kst_date as _shared_parse_record_kst_date,
+    normalize_vendor_keep_parens as _shared_normalize_keep_parens,
+    vendor_name_variants as _shared_vendor_name_variants,
+    normalize_db_record as _shared_normalize_db_record,
+    merge_db_records as _shared_merge_db_records,
+    evaluate_split_procurement_risk as _shared_evaluate_split_procurement_risk,
+    parse_flexible_date as _shared_parse_flexible_date,
+    compute_quote_expiry as _shared_compute_quote_expiry,
+    resolve_quote_vat_and_total as _shared_resolve_quote_vat_and_total,
+    analyze_quote_contract_caveats as _shared_analyze_quote_contract_caveats,
 )
 
 IS_WINDOWS = (os.name == "nt")
@@ -55,7 +71,8 @@ IS_WINDOWS = (os.name == "nt")
 # 💡 [신규] 국세청 사업자 휴폐업 조회 엔진 (1시간 캐싱으로 반복 호출 방지)
 @st.cache_data(ttl=3600, show_spinner=False)
 def check_nts_business(biz_no_str, api_key=""):
-    clean_b = re.sub(r'[^\d]', '', str(biz_no_str))
+    repaired_b = repair_business_number_ocr(biz_no_str) or str(biz_no_str or "")
+    clean_b = re.sub(r'[^\d]', '', repaired_b)
     if len(clean_b) != 10: 
         return "⚠️ 번호오류"
     
@@ -223,10 +240,10 @@ try:
 except Exception:
     pass
 
+_root_env = os.path.join(_PAGE_ROOT_DIR, ".env")
+if os.path.exists(_root_env):
+    load_dotenv(_root_env)
 load_dotenv()
-dev_env = os.path.join(r"C:\PurchasingExtractor_Dev", ".env")
-if os.path.exists(dev_env):
-    load_dotenv(dev_env)
 
 def get_secret(primary_key, aliases=None):
     if aliases is None: aliases = []
@@ -258,7 +275,10 @@ def get_secret(primary_key, aliases=None):
         
     return None
 
-API_KEY = get_secret("GEMINI_API_KEY", ["GEMINI_KEY", "GOOGLE_API_KEY", "API_KEY"])
+_RAW_API_KEYS = get_secret("GEMINI_API_KEYS", [])
+_RAW_API_KEY = get_secret("GEMINI_API_KEY", ["GEMINI_KEY", "GOOGLE_API_KEY", "API_KEY"])
+API_KEY_POOL = parse_gemini_api_keys(_RAW_API_KEYS, _RAW_API_KEY)
+API_KEY = API_KEY_POOL[0] if API_KEY_POOL else None
 NTS_API_KEY = get_secret("NTS_API_KEY", ["NTS_KEY", "ODCLOUD_API_KEY"])
 
 missing_files = [f for f in REQUIRED_FILES if not get_template_path(f)]
@@ -284,7 +304,14 @@ if missing_keys:
     )
     st.stop()
 
-ai_client = genai.Client(api_key=API_KEY, http_options={"api_version": "v1beta", "timeout": 35000})
+_AI_CLIENT_CACHE = {}
+
+def _get_ai_client(api_key):
+    if api_key not in _AI_CLIENT_CACHE:
+        _AI_CLIENT_CACHE[api_key] = genai.Client(api_key=api_key, http_options={"api_version": "v1beta", "timeout": 35000})
+    return _AI_CLIENT_CACHE[api_key]
+
+ai_client = _get_ai_client(API_KEY)
 
 INSPECTOR_INFO = APP_CONFIG.get("inspector_info", DEFAULT_APP_CONFIG["inspector_info"])
 BUYER_STAFF = APP_CONFIG.get("buyer_staff", DEFAULT_APP_CONFIG["buyer_staff"])
@@ -573,20 +600,8 @@ def _sanitize_gsheets_err(err):
     return msg
 
 def _normalize_sheet_record(row, raw_obj=None):
-    """구글 시트 행과 로컬 캐시 meta 간 키 이름 차이(띄어쓰기/숫자형 등)를 통일합니다."""
-    meta = dict(row or {})
-    raw = raw_obj if isinstance(raw_obj, dict) else {}
-    if meta.get("구매요구번호") is not None:
-        meta["구매요구번호"] = str(meta.get("구매요구번호", "")).strip()
-    vendor_mgr = meta.get("업체담당자정보") or meta.get("업체담당자 정보") or ""
-    if vendor_mgr:
-        meta["업체담당자정보"] = vendor_mgr
-        meta["업체담당자 정보"] = vendor_mgr
-    remarks_val = meta.get("비고사항") or meta.get("물품비고") or raw.get("remarks", "") or ""
-    if remarks_val:
-        meta["비고사항"] = remarks_val
-        meta["물품비고"] = remarks_val
-    return meta
+    """구글 시트 행과 로컬 캐시 meta 간 키 이름 차이(띄어쓰기/숫자형/Raw_data 누락 등)를 통일합니다."""
+    return _shared_normalize_db_record(row, raw_obj)
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _fetch_gsheets_rows_cached(url):
@@ -637,22 +652,27 @@ def _write_local_cache_dict(cache_dict):
         log(f"로컬 캐시 저장 오류: {e}")
 
 def save_to_cache(req_no, meta_data, raw_data):
+    req_no_key = _normalize_req_no(req_no) or str(req_no or "").strip()
+    meta_clean = dict(meta_data or {})
+    if req_no_key:
+        meta_clean["구매요구번호"] = req_no_key
+
     # 1. 로컬 캐시 파일 저장 (오프라인 / 빠른 로드용)
     cache = _read_local_cache_dict()
-    existing_record = cache.get(req_no, {"meta": {}, "raw": {}})
-    existing_record.setdefault("meta", {}).update(meta_data)
-    existing_record.setdefault("raw", {}).update(raw_data)
-    cache[req_no] = existing_record
+    existing_record = cache.get(req_no_key, {"meta": {}, "raw": {}})
+    existing_record.setdefault("meta", {}).update(meta_clean)
+    existing_record.setdefault("raw", {}).update(raw_data or {})
+    cache[req_no_key] = existing_record
     _write_local_cache_dict(cache)
 
     # 2. 구글 시트 영구 저장소 (Google Apps Script API) 연동
     if GSHEETS_URL:
         try:
-            gsheet_payload = dict(meta_data)
-            gsheet_payload["Raw_data"] = json.dumps(raw_data, ensure_ascii=False)
+            gsheet_payload = dict(meta_clean)
+            gsheet_payload["Raw_data"] = json.dumps(raw_data or {}, ensure_ascii=False)
             res = requests.post(GSHEETS_URL, json={"data": gsheet_payload}, timeout=25)
             if res.status_code == 200:
-                log(f"구글 시트 저장 성공 ({req_no})")
+                log(f"구글 시트 저장 성공 ({req_no_key})")
             else:
                 log(f"구글 시트 저장 실패 ({res.status_code}): {res.text[:200]}")
         except Exception as e:
@@ -661,11 +681,15 @@ def save_to_cache(req_no, meta_data, raw_data):
     clear_db_caches()
 
 def delete_from_cache(req_no):
-    req_no_str = str(req_no).strip()
+    req_no_str = _normalize_req_no(req_no) or str(req_no or "").strip()
     # 1. 로컬 캐시 삭제
     cache = _read_local_cache_dict()
-    if req_no_str in cache:
-        del cache[req_no_str]
+    removed = False
+    for k in list(cache.keys()):
+        if k == req_no_str or (_normalize_req_no(k) and _normalize_req_no(k) == req_no_str):
+            del cache[k]
+            removed = True
+    if removed:
         _write_local_cache_dict(cache)
 
     # 2. 구글 시트 영구 저장소 삭제 요청
@@ -688,10 +712,6 @@ def get_cache_list():
     rows = fetch_gsheets_rows()
     if rows:
         for row in rows:
-            req_no = str(row.get("구매요구번호", "")).strip()
-            if not req_no or req_no.startswith("TEST"):
-                continue
-
             raw_str = row.get("Raw_data", "")
             raw_obj = {}
             if raw_str:
@@ -701,6 +721,10 @@ def get_cache_list():
                     pass
 
             norm_meta = _normalize_sheet_record(row, raw_obj)
+            req_no = _normalize_req_no(norm_meta.get("구매요구번호", "")) or str(row.get("구매요구번호", "")).strip()
+            if not req_no or req_no.upper().startswith("TEST"):
+                continue
+
             item_record = {
                 "구매요구번호": req_no,
                 "과제번호": norm_meta.get("과제번호", ""),
@@ -711,12 +735,22 @@ def get_cache_list():
                 "업체담당자정보": norm_meta.get("업체담당자정보", ""),
                 "비고사항": norm_meta.get("비고사항", ""),
             }
-            result_map[req_no] = (item_record, raw_obj, norm_meta)
+            if req_no in result_map:
+                _, prev_raw, prev_meta = result_map[req_no]
+                merged_meta = dict(prev_meta)
+                for mk, mv in norm_meta.items():
+                    if mv not in (None, ""):
+                        merged_meta[mk] = mv
+                merged_raw = raw_obj or prev_raw
+                result_map[req_no] = (item_record, merged_raw, merged_meta)
+            else:
+                result_map[req_no] = (item_record, raw_obj, norm_meta)
 
     # 2. 로컬 캐시 병합 (오프라인 상태이거나 미동기화 건 보완)
     local_db = _read_local_cache_dict()
-    for req_no, v in local_db.items():
-        if str(req_no).startswith("TEST"):
+    for raw_key, v in local_db.items():
+        req_no = _normalize_req_no(raw_key) or str(raw_key).strip()
+        if not req_no or req_no.upper().startswith("TEST"):
             continue
         meta = _normalize_sheet_record(v.get("meta", {}), v.get("raw", {}))
         raw = v.get("raw", {})
@@ -734,7 +768,11 @@ def get_cache_list():
         else:
             existing_item, existing_raw, existing_row = result_map[req_no]
             if not existing_raw and raw:
-                result_map[req_no] = (existing_item, raw, existing_row)
+                existing_raw = raw
+            for mk, mv in meta.items():
+                if mv not in (None, "") and not existing_row.get(mk):
+                    existing_row[mk] = mv
+            result_map[req_no] = (existing_item, existing_raw, existing_row)
 
     # 3. 로컬 파일에 동기화 상태 캐싱 (가능한 환경에서만)
     if result_map:
@@ -752,12 +790,19 @@ def get_cache_list():
 
 def load_cache_entry(req_no):
     """구매요구번호 기준으로 (raw_data, meta_data)를 로컬 캐시 및 구글 시트에서 조회합니다."""
-    req_no_str = str(req_no).strip()
+    req_no_str = _normalize_req_no(req_no) or str(req_no or "").strip()
     if not req_no_str:
         return None, {}
 
     local_db = _read_local_cache_dict()
-    local_entry = local_db.get(req_no_str, {}) if isinstance(local_db, dict) else {}
+    local_entry = {}
+    if isinstance(local_db, dict):
+        local_entry = local_db.get(req_no_str, {})
+        if not local_entry:
+            for lk, lv in local_db.items():
+                if _normalize_req_no(lk) == req_no_str:
+                    local_entry = lv
+                    break
     local_raw = local_entry.get("raw")
     local_meta = _normalize_sheet_record(local_entry.get("meta", {}), local_raw)
 
@@ -766,21 +811,32 @@ def load_cache_entry(req_no):
 
     rows = fetch_gsheets_rows()
     if rows:
-        for row in rows:
-            if str(row.get("구매요구번호", "")).strip() == req_no_str:
-                raw_obj = local_raw
+        matched_rows = [
+            row for row in rows
+            if (_normalize_req_no(row.get("구매요구번호", "")) or str(row.get("구매요구번호", "")).strip()) == req_no_str
+        ]
+        if matched_rows:
+            merged_sheet_meta = {}
+            raw_obj = local_raw
+            for row in matched_rows:
+                row_raw = None
                 raw_str = row.get("Raw_data", "")
-                if not raw_obj and raw_str:
+                if raw_str:
                     try:
-                        raw_obj = json.loads(raw_str)
+                        row_raw = json.loads(raw_str)
                     except Exception:
-                        raw_obj = None
-                sheet_meta = _normalize_sheet_record(row, raw_obj)
-                if local_meta:
-                    merged_meta = dict(sheet_meta)
-                    merged_meta.update({k: v for k, v in local_meta.items() if v})
-                    sheet_meta = merged_meta
-                return raw_obj, sheet_meta
+                        row_raw = None
+                if row_raw:
+                    raw_obj = row_raw
+                norm_r = _normalize_sheet_record(row, row_raw or raw_obj)
+                for k, v in norm_r.items():
+                    if v not in (None, ""):
+                        merged_sheet_meta[k] = v
+            if local_meta:
+                for k, v in local_meta.items():
+                    if v not in (None, "") and not merged_sheet_meta.get(k):
+                        merged_sheet_meta[k] = v
+            return raw_obj, merged_sheet_meta
 
     return local_raw or None, local_meta
 
@@ -789,59 +845,22 @@ def load_from_cache(req_no):
     return raw_obj
 
 def fetch_all_db_records():
-    records = []
-    # 1. 구글 시트 영구 저장소 조회
-    rows = fetch_gsheets_rows()
-    if rows:
-        for r in rows:
-            req_no = str(r.get("구매요구번호", "")).strip()
-            if req_no and not req_no.startswith("TEST"):
-                records.append(r)
-
-    # 2. 로컬 캐시 파일 조회 및 보완
-    local_data = _read_local_cache_dict()
-    existing_reqs = {str(r.get("구매요구번호", "")).strip() for r in records}
-    for req_no, v in local_data.items():
-        req_no_str = str(req_no).strip()
-        if req_no_str not in existing_reqs and not req_no_str.startswith("TEST"):
-            meta = dict(v.get("meta", {}))
-            meta["구매요구번호"] = req_no_str
-            records.append(meta)
-
-    return records
+    """구글 시트 전체 행과 로컬 캐시를 구매요구번호별로 누락 없이 병합해 반환합니다."""
+    return _shared_merge_db_records(fetch_gsheets_rows(), _read_local_cache_dict())
 
 def _normalize_req_no(val):
     """시트 숫자형(예: '202611170002.0')이나 공백을 포함한 구매요구번호 문자열을 정규화합니다."""
-    s = str(val or "").strip()
-    return re.sub(r'\.0+$', '', s)
+    return _shared_normalize_req_no(val)
 
 _LEGAL_ENTITY_TOKENS = {'주', '유', '사', '자', '재', '합', '복', '합자', '합명', '주식회사', '유한회사', '사단법인', '재단법인', '유한책임회사'}
 
 def _normalize_keep_parens(name_str):
     """법인격 표기만 제거하되, 괄호 안 상호(예: '최지운(아이맥스)')는 유지한 채 정규화합니다."""
-    merged_src = re.sub(r'\(\s*[주유사자재합]\s*\)|㈜|㈲', '', str(name_str or ''))
-    merged = re.sub(r'[^\w가-힣]', '', merged_src).lower()
-    for kw in ('주식회사', '유한회사', '합자회사', '합명회사', '사단법인', '재단법인', '유한책임회사'):
-        merged = merged.replace(kw, '')
-    return merged.strip()
+    return _shared_normalize_keep_parens(name_str)
 
 def _vendor_name_variants(name_str):
     """'JSC(제이에스씨)' 같은 한/영 병기 상호에서 괄호 안팎 표기를 모두 비교 후보로 추출합니다."""
-    raw = str(name_str or "").strip()
-    if not raw:
-        return set()
-    variants = set()
-    base = clean_name(raw)
-    if len(base) >= 2:
-        variants.add(base)
-    for inner in re.findall(r'[\(\[]([^\)\]]+)[\)\]]', raw):
-        inner_clean = clean_name(inner)
-        if len(inner_clean) >= 2 and inner_clean not in _LEGAL_ENTITY_TOKENS:
-            variants.add(inner_clean)
-    merged = _normalize_keep_parens(raw)
-    if len(merged) >= 2:
-        variants.add(merged)
-    return variants
+    return _shared_vendor_name_variants(name_str)
 
 def verify_account_holder_match(vendor_name, rep_name, bank_holder):
     """통장 예금주와 상호·대표자명을 대조해 검증 결과 문구와 반려 사유를 반환합니다.
@@ -913,106 +932,27 @@ def verify_account_holder_match(vendor_name, rep_name, bank_holder):
         f"통장 예금주({b_str})와 사업자 명의 불일치",
     )
 
-def _parse_record_kst_date(val):
-    """ISO UTC('...Z') 또는 'YYYY-MM-DD' / 'YYYY. M. D' 형식을 KST date로 안전 변환합니다."""
-    s = str(val or "").strip()
-    if not s:
-        return None
-    if re.search(r'(?:Z|[+-]\d{2}:?\d{2})$', s):
-        try:
-            iso_s = re.sub(r'Z$', '+00:00', s)
-            dt = datetime.datetime.fromisoformat(iso_s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            return dt.astimezone(KST).date()
-        except Exception:
-            pass
-    m_date = re.search(r'(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})', s)
-    if not m_date:
-        return None
-    try:
-        return datetime.date(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)))
-    except Exception:
-        return None
+def _parse_record_kst_date(val, req_no=""):
+    """ISO UTC('...Z'), 'YYYY-MM-DD', 한글/JS 날짜, 시리얼번호를 KST date로 안전 변환합니다."""
+    return _shared_parse_record_kst_date(val, req_no=req_no)
 
-def check_split_procurement_risk(project_no, vendor_name, vendor_biz, current_req_no, current_amt):
+def check_split_procurement_risk(project_no, vendor_name, vendor_biz, current_req_no, current_amt, return_detail=False):
     """
-    동일 과제번호 기준 1개월(31일) 이내 동일 업체와의 기존 구매요청 건이 있을 경우 사전 확인 문구 반환
+    동일 과제번호 기준 1개월(31일) 이내 동일 업체와의 모든 기존 구매요청 건을
+    구매요구번호별로 전부 조회·합산하여 검증하고, 2,200만 원 초과 시 반려 사유를 생성합니다.
     """
-    if not project_no or not str(project_no).strip() or "확인" in str(project_no):
-        return [], 0, []
-        
-    clean_curr_pno = re.sub(r'[\s\-_]', '', str(project_no)).upper()
-    clean_curr_biz = re.sub(r'[^\d]', '', str(vendor_biz or ''))
-    curr_ven_variants = _vendor_name_variants(vendor_name)
-    curr_req_str = _normalize_req_no(current_req_no)
-    
-    if not clean_curr_biz and not curr_ven_variants:
-        return [], 0, []
-        
-    records = fetch_all_db_records()
-    today = today_kst()
-    matching_records = []
-    seen_reqs = set()
-    
-    for r in records:
-        r_req = _normalize_req_no(r.get("구매요구번호", ""))
-        if not r_req or r_req.startswith("TEST"):
-            continue
-        if curr_req_str and r_req == curr_req_str:
-            continue
-        if r_req in seen_reqs:
-            continue
-            
-        r_pno = str(r.get("과제번호", "")).strip()
-        clean_r_pno = re.sub(r'[\s\-_]', '', r_pno).upper()
-        if not clean_r_pno or clean_r_pno != clean_curr_pno:
-            continue
-            
-        r_biz = re.sub(r'[^\d]', '', str(r.get("사업자번호", "")))
-        r_ven_variants = _vendor_name_variants(r.get("업체명", ""))
-        
-        is_same_vendor = False
-        if clean_curr_biz and len(clean_curr_biz) >= 10 and r_biz and len(r_biz) >= 10:
-            if clean_curr_biz == r_biz:
-                is_same_vendor = True
-        if not is_same_vendor and curr_ven_variants and r_ven_variants:
-            if curr_ven_variants & r_ven_variants:
-                is_same_vendor = True
-            
-        if not is_same_vendor:
-            continue
-            
-        # DB 등록일(KST) 기준 1개월(31일) 이내 여부 체크
-        r_date = _parse_record_kst_date(r.get("요청분석일자", ""))
-        if not r_date:
-            continue
-            
-        diff_days = (today - r_date).days
-        if -2 <= diff_days <= 31:
-            amt_num = safe_int(r.get("구매요청액", ""))
-            matching_records.append({
-                "req_no": r_req,
-                "date": r_date.strftime("%Y-%m-%d"),
-                "amt": amt_num,
-                "ven": r.get("업체명", "")
-            })
-            seen_reqs.add(r_req)
-            
-    if not matching_records:
-        return [], 0, []
-        
-    # 날짜순 정렬
-    matching_records.sort(key=lambda x: x.get('date', ''))
-    past_sum = sum(m["amt"] for m in matching_records)
-    combined_total = past_sum + int(current_amt or 0)
-    
-    # 사용자 지정 포맷: 구매요구번호 XXXX건 동일과제, 동일업체 / 총 구매요청액 XXXX원
-    # 과거건과 현재 요청건 금액을 모두 합산한 누적 총액(combined_total)으로 기재
-    req_nos_str = ", ".join([str(m["req_no"]) for m in matching_records])
-    warn_msg = f"구매요구번호 {req_nos_str}건 동일과제, 동일업체 / 총 구매요청액 {combined_total:,}원"
-    
-    return [warn_msg], combined_total, matching_records
+    res = _shared_evaluate_split_procurement_risk(
+        records=fetch_all_db_records(),
+        project_no=project_no,
+        vendor_name=vendor_name,
+        vendor_biz=vendor_biz,
+        current_req_no=current_req_no,
+        current_amt=current_amt,
+        today=today_kst(),
+    )
+    if return_detail:
+        return res
+    return res["warn_msgs"], res["combined_total"], res["matches"]
 
 # ==========================================
 # 3. 데이터 파싱 엔진
@@ -1297,7 +1237,7 @@ def parse_service_erp(text, force_category):
             continue
     return items, valid_format
 
-def generate_opinion(req_type, contract_type, amount, item_list, raw_finance_text="", raw_req_text="", ai_res=None, project_no="", vendor_name="", vendor_bizno="", current_req_no="", vendor_phone_override=None, vendor_email_override=None): 
+def generate_opinion(req_type, contract_type, amount, item_list, raw_finance_text="", raw_req_text="", ai_res=None, project_no="", vendor_name="", vendor_bizno="", current_req_no="", vendor_phone_override=None, vendor_email_override=None, split_warns=None): 
     rules_triggered = []
     
     # 1. 간접비건 확인 (재원내역 또는 요청서 텍스트)
@@ -1375,22 +1315,25 @@ def generate_opinion(req_type, contract_type, amount, item_list, raw_finance_tex
             rules_triggered.append("업체담당자 정보 확인필요")
 
     # 5. 동일과제/동일업체 1개월 내 구매요청 이력 확인
-    p_no_to_check = project_no
-    curr_req_to_check = current_req_no
-    if (not p_no_to_check or "확인" in str(p_no_to_check) or not curr_req_to_check) and raw_req_text:
-        b_info = extract_base_info(raw_req_text)
-        if b_info:
-            if not p_no_to_check or "확인" in str(p_no_to_check):
-                p_no_to_check = b_info.get('p_no', '')
-            if not curr_req_to_check:
-                c_req = b_info.get('req_no', '')
-                if c_req and "확인" not in c_req:
-                    curr_req_to_check = c_req
-        
-    v_name_to_check = vendor_name or (ai_res.get('사업자등록증_상호명') or ai_res.get('업체명', '') if ai_res else '')
-    v_biz_to_check = vendor_bizno or (ai_res.get('사업자등록증_등록번호') or ai_res.get('사업자번호', '') if ai_res else '')
-    
-    dup_warns, _, _ = check_split_procurement_risk(p_no_to_check, v_name_to_check, v_biz_to_check, curr_req_to_check, amount)
+    if split_warns is not None:
+        dup_warns = split_warns
+    else:
+        p_no_to_check = project_no
+        curr_req_to_check = current_req_no
+        if (not p_no_to_check or "확인" in str(p_no_to_check) or not curr_req_to_check) and raw_req_text:
+            b_info = extract_base_info(raw_req_text)
+            if b_info:
+                if not p_no_to_check or "확인" in str(p_no_to_check):
+                    p_no_to_check = b_info.get('p_no', '')
+                if not curr_req_to_check:
+                    c_req = b_info.get('req_no', '')
+                    if c_req and "확인" not in c_req:
+                        curr_req_to_check = c_req
+
+        v_name_to_check = vendor_name or (ai_res.get('사업자등록증_상호명') or ai_res.get('업체명', '') if ai_res else '')
+        v_biz_to_check = vendor_bizno or (ai_res.get('사업자등록증_등록번호') or ai_res.get('사업자번호', '') if ai_res else '')
+
+        dup_warns, _, _ = check_split_procurement_risk(p_no_to_check, v_name_to_check, v_biz_to_check, curr_req_to_check, amount)
     if dup_warns:
         if isinstance(dup_warns, list):
             rules_triggered.extend(dup_warns)
@@ -1422,6 +1365,12 @@ class _AIQuoteDoc(BaseModel):
     수신자: str
     발행일자: str
     유효기간문구: str
+    부가세별도여부: str
+    납기조건: str
+    결제조건: str
+    금액변동조건: str
+    계약특이사항_목록: List[str]
+    비고_원문: str
     공급가액: int
     부가세: int
     총금액: int
@@ -1441,6 +1390,9 @@ class _AIExtractionSchema(BaseModel):
 
 
 def _format_bizno_10(val):
+    repaired = repair_business_number_ocr(val)
+    if repaired:
+        return repaired
     digits = re.sub(r'[^\d]', '', str(val or ''))
     if len(digits) == 10:
         return f"{digits[:3]}-{digits[3:5]}-{digits[5:]}"
@@ -1448,51 +1400,11 @@ def _format_bizno_10(val):
 
 
 def _parse_ymd_date(val):
-    s = str(val or '').strip()
-    m = re.search(r'(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})', s)
-    if not m:
-        return None
-    try:
-        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    except ValueError:
-        return None
+    return _shared_parse_flexible_date(val)
 
 
-def _add_months(dt, months):
-    total_m = (dt.month - 1) + months
-    year = dt.year + total_m // 12
-    month = (total_m % 12) + 1
-    day = min(dt.day, calendar.monthrange(year, month)[1])
-    return datetime.date(year, month, day)
-
-
-def _compute_expiry_date(issue_date_str, validity_text):
-    raw_v = str(validity_text or '').strip()
-    if not raw_v or any(kw in raw_v for kw in ["무기한", "없음", "해당없음", "미기재", "공란", "별도 표기 없음"]):
-        return "무기한"
-
-    explicit_dt = _parse_ymd_date(raw_v)
-    if explicit_dt:
-        return explicit_dt.strftime('%Y-%m-%d')
-
-    issue_dt = _parse_ymd_date(issue_date_str)
-    if issue_dt:
-        m_mon = re.search(r'(\d+)\s*(?:개?월|달)', raw_v)
-        if m_mon:
-            return _add_months(issue_dt, int(m_mon.group(1))).strftime('%Y-%m-%d')
-        if "한달" in raw_v.replace(" ", ""):
-            return _add_months(issue_dt, 1).strftime('%Y-%m-%d')
-        m_wk = re.search(r'(\d+)\s*주', raw_v)
-        if m_wk:
-            return (issue_dt + datetime.timedelta(weeks=int(m_wk.group(1)))).strftime('%Y-%m-%d')
-        m_day = re.search(r'(\d+)\s*일', raw_v)
-        if m_day:
-            return (issue_dt + datetime.timedelta(days=int(m_day.group(1)))).strftime('%Y-%m-%d')
-        if any(kw in raw_v for kw in ["당월", "월말"]):
-            last_day = calendar.monthrange(issue_dt.year, issue_dt.month)[1]
-            return datetime.date(issue_dt.year, issue_dt.month, last_day).strftime('%Y-%m-%d')
-
-    return raw_v
+def _compute_expiry_date(issue_date_str, validity_text, notes_text=""):
+    return _shared_compute_quote_expiry(issue_date_str, validity_text, notes_text=notes_text)["expiry_date"]
 
 
 def _sanitize_pdf_bytes_if_bloated(raw_bytes):
@@ -1524,12 +1436,58 @@ def _sanitize_pdf_bytes_if_bloated(raw_bytes):
     return raw_bytes
 
 
+def _format_expiry_basis(exp_info):
+    if not isinstance(exp_info, dict):
+        return ""
+    src = str(exp_info.get("source_text") or "").strip()
+    iss = str(exp_info.get("issue_date") or "").strip()
+    if not src:
+        return ""
+    if iss and src != exp_info.get("expiry_date"):
+        return f"발행일 {iss} + '{src}'"
+    return f"'{src}'"
+
+
 def _normalize_ai_extraction(raw_data, model_name=""):
-    """AI 원본 추출(문서별 견적서목록)을 파이썬 규칙으로 검산·정리해 최종 스키마로 변환합니다."""
+    """AI 원본 추출(문서별 견적서목록 또는 수동 JSON)을 파이썬 규칙으로 검산·정리해 최종 스키마로 변환합니다."""
     if not isinstance(raw_data, dict):
         return raw_data
     if "견적서목록" not in raw_data:
-        return raw_data
+        flat = dict(raw_data)
+        raw_caveats = flat.get("계약특이사항_목록") or flat.get("특이사항") or []
+        if isinstance(raw_caveats, str):
+            raw_caveats = [raw_caveats] if raw_caveats.strip() else []
+        notes_blob = "\n".join([
+            str(flat.get("비고_원문") or ""),
+            *[str(c) for c in raw_caveats],
+        ]).strip()
+        if flat.get("발행일자") or flat.get("유효기간문구") or notes_blob:
+            cur_exp = str(flat.get("만료일자") or "").strip()
+            exp_info = _shared_compute_quote_expiry(
+                flat.get("발행일자", ""),
+                flat.get("유효기간문구", "") or cur_exp,
+                notes_text=notes_blob,
+            )
+            if exp_info["is_parsed_date"] or not cur_exp:
+                flat["만료일자"] = exp_info["expiry_date"]
+            basis = _format_expiry_basis(exp_info)
+            if basis:
+                flat["유효기간근거"] = basis
+        if flat.get("부가세별도여부") or notes_blob:
+            vat_info = _shared_resolve_quote_vat_and_total(
+                supply=flat.get("공급가액", 0),
+                vat=flat.get("부가세", 0),
+                total=flat.get("총금액", 0),
+                vat_status_str=flat.get("부가세별도여부", ""),
+                notes_text=notes_blob,
+            )
+            flat["부가세별도여부"] = vat_info["vat_status"]
+            flat["표기총금액"] = vat_info["stated_total"]
+            flat["부가세자동가산여부"] = vat_info["vat_added"]
+            flat["가산부가세액"] = vat_info["added_vat_amt"]
+            if vat_info["vat_added"] and vat_info["final_total"] > 0:
+                flat["총금액"] = vat_info["final_total"]
+        return flat
 
     reg_name = str(raw_data.get("사업자등록증_상호명") or "").strip()
     reg_biz = _format_bizno_10(raw_data.get("사업자등록증_등록번호") or "")
@@ -1566,12 +1524,32 @@ def _normalize_ai_extraction(raw_data, model_name=""):
         vat = safe_int(q.get("부가세", 0))
         total = safe_int(q.get("총금액", 0))
 
-        # 부가세가 명시되어 있는데 총금액이 0이거나 공급가액만 들어온 경우 자동 보정
-        if supply > 0 and vat > 0:
-            if total == 0 or abs(total - supply) <= 10:
-                total = supply + vat
-        elif total == 0:
-            total = supply if supply > 0 else item_sum
+        q_caveats = q.get("계약특이사항_목록") or []
+        if isinstance(q_caveats, str):
+            q_caveats = [q_caveats] if q_caveats.strip() else []
+        q_caveats = [str(c).strip() for c in q_caveats if str(c or "").strip()]
+        q_notes_raw = str(q.get("비고_원문") or "").strip()
+        q_price_risk = str(q.get("금액변동조건") or "").strip()
+        q_delivery = str(q.get("납기조건") or "").strip()
+        q_payment = str(q.get("결제조건") or "").strip()
+        q_vat_status_raw = str(q.get("부가세별도여부") or "").strip()
+
+        notes_blob = "\n".join([q_price_risk, q_delivery, q_payment, *q_caveats, q_notes_raw]).strip()
+
+        # 부가세 별도/누락 여부 판별 및 VAT 포함 기준 최종 계약요청액 산출
+        vat_info = _shared_resolve_quote_vat_and_total(
+            supply=supply,
+            vat=vat,
+            total=total,
+            vat_status_str=q_vat_status_raw,
+            notes_text=notes_blob,
+            item_sum=item_sum,
+        )
+
+        # 유효기간 계산 (상단 유효기간문구 + 하단 비고 원문 이중 안전망)
+        q_issue_date = str(q.get("발행일자") or "").strip()
+        q_validity_raw = str(q.get("유효기간문구") or "").strip()
+        exp_info = _shared_compute_quote_expiry(q_issue_date, q_validity_raw, notes_text=notes_blob)
 
         q_email = str(q.get("이메일") or "").strip()
         if is_internal_sejong_email(q_email):
@@ -1585,43 +1563,77 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             "연락처": str(q.get("연락처") or "").strip(),
             "이메일": q_email,
             "수신자": str(q.get("수신자") or "").strip(),
-            "발행일자": str(q.get("발행일자") or "").strip(),
-            "유효기간문구": str(q.get("유효기간문구") or "").strip(),
-            "제출금액": total,
+            "발행일자": exp_info.get("issue_date") or q_issue_date,
+            "유효기간문구": exp_info.get("source_text") or q_validity_raw,
+            "만료일자": exp_info.get("expiry_date") or "무기한",
+            "유효기간근거": _format_expiry_basis(exp_info),
+            "공급가액": supply,
+            "부가세": vat,
+            "표기총금액": vat_info["stated_total"],
+            "부가세별도여부": vat_info["vat_status"],
+            "부가세자동가산여부": vat_info["vat_added"],
+            "가산부가세액": vat_info["added_vat_amt"],
+            "제출금액": vat_info["final_total"],
+            "납기조건": q_delivery,
+            "결제조건": q_payment,
+            "금액변동조건": q_price_risk,
+            "계약특이사항_목록": q_caveats,
+            "비고_원문": q_notes_raw,
             "품목리스트": q_items,
         })
 
-    # 1. 비교견적리스트 및 최저가 업체 결정론적 선정
+    # 1. 비교견적리스트 및 최저가 업체 결정론적 선정 (반드시 VAT 포함 최종 금액 기준)
     valid_quotes = [q for q in quotes if q["제출금액"] > 0]
     lowest = min(valid_quotes, key=lambda x: x["제출금액"]) if valid_quotes else (quotes[0] if quotes else {})
 
     comp_list = [
-        {"업체명": q["업체명"], "사업자번호": q["사업자번호"], "제출금액": q["제출금액"]}
+        {
+            "업체명": q["업체명"],
+            "사업자번호": q["사업자번호"],
+            "제출금액": q["제출금액"],
+            "부가세별도여부": q["부가세별도여부"],
+            "부가세자동가산여부": q["부가세자동가산여부"],
+        }
         for q in quotes
     ]
+    comp_expiry_list = [
+        {
+            "업체명": q["업체명"] or "견적업체",
+            "발행일자": q["발행일자"],
+            "유효기간문구": q["유효기간문구"],
+            "만료일자": q["만료일자"],
+            "유효기간근거": q["유효기간근거"],
+            "제출금액": q["제출금액"],
+            "최저가여부": (q is lowest),
+        }
+        for q in quotes
+    ]
+
     if len(quotes) >= 2 and lowest:
-        comp_desc = ", ".join([f"{q['업체명']}({q['제출금액']:,}원)" for q in quotes])
-        lowest_reason = f"{comp_desc} 중 가장 낮은 금액을 제시한 {lowest['업체명']}({lowest['제출금액']:,}원) 선정"
+        def _fmt_q_price(q):
+            tag = " [VAT가산]" if q["부가세자동가산여부"] else ""
+            return f"{q['업체명']}({q['제출금액']:,}원{tag})"
+        comp_desc = ", ".join([_fmt_q_price(q) for q in quotes])
+        lowest_reason = f"{comp_desc} 중 부가세 포함 최종 금액이 가장 낮은 {lowest['업체명']}({lowest['제출금액']:,}원) 선정"
     elif lowest:
-        lowest_reason = f"단일견적: {lowest['업체명']}({lowest['제출금액']:,}원)"
+        tag = " [VAT 10% 자동가산]" if lowest.get("부가세자동가산여부") else ""
+        lowest_reason = f"단일견적: {lowest['업체명']}({lowest['제출금액']:,}원{tag})"
     else:
         lowest_reason = "견적서 미검출"
 
-    # 2. 수신자명 확인 (모든 견적서에 세종대학교 산학협력단 명의 포함 여부)
+    # 2. 수신자명 확인 (모든 견적서에 세종대학교 산학협력단 명의 포함 여부 - 영문 IACF 포함)
     if not quotes:
         recv_check = "미검출"
     else:
         bad_recvs = []
         for q in quotes:
-            r_clean = re.sub(r'\s+', '', q["수신자"])
-            has_sejong = "세종대" in r_clean
-            has_iacf = ("산학협력단" in r_clean) or ("산단" in r_clean)
-            if not (has_sejong and has_iacf):
+            if not is_sejong_iacf_recipient(q["수신자"]):
                 bad_recvs.append(f"{q['업체명'] or '견적서'}: '{q['수신자'] or '미기재'}'")
         recv_check = "예" if not bad_recvs else f"아니오({', '.join(bad_recvs)})"
 
-    # 3. 유효기간 만료일자 계산
-    exp_date_str = _compute_expiry_date(lowest.get("발행일자", ""), lowest.get("유효기간문구", "")) if lowest else "무기한"
+    # 3. 최저가 견적서 유효기간 만료일자 및 근거
+    exp_date_str = lowest.get("만료일자", "무기한") if lowest else "무기한"
+    exp_basis_str = lowest.get("유효기간근거", "") if lowest else ""
 
     # 4. 사업자등록증 ↔ 최저가 견적서 일치 검증
     if not reg_biz and not reg_name:
@@ -1677,14 +1689,29 @@ def _normalize_ai_extraction(raw_data, model_name=""):
         "예금주": bank_holder,
         "계좌번호": bank_acc,
         "비교견적리스트": comp_list,
+        "비교견적_유효기간목록": comp_expiry_list,
         "최저가판단과정": lowest_reason,
         "수신자명확인": recv_check,
+        "발행일자": lowest.get("발행일자", "") if lowest else "",
+        "유효기간문구": lowest.get("유효기간문구", "") if lowest else "",
+        "유효기간근거": exp_basis_str,
         "만료일자": exp_date_str,
         "동일규격확인": spec_check,
         "사업자일치여부": biz_match_str,
-        "총금액": lowest.get("제출금액", 0),
+        "공급가액": lowest.get("공급가액", 0) if lowest else 0,
+        "부가세": lowest.get("부가세", 0) if lowest else 0,
+        "표기총금액": lowest.get("표기총금액", 0) if lowest else 0,
+        "부가세별도여부": lowest.get("부가세별도여부", "미기재") if lowest else "미기재",
+        "부가세자동가산여부": lowest.get("부가세자동가산여부", False) if lowest else False,
+        "가산부가세액": lowest.get("가산부가세액", 0) if lowest else 0,
+        "총금액": lowest.get("제출금액", 0) if lowest else 0,
+        "납기조건": lowest.get("납기조건", "") if lowest else "",
+        "결제조건": lowest.get("결제조건", "") if lowest else "",
+        "금액변동조건": lowest.get("금액변동조건", "") if lowest else "",
+        "계약특이사항_목록": lowest.get("계약특이사항_목록", []) if lowest else [],
+        "비고_원문": lowest.get("비고_원문", "") if lowest else "",
         "공사확인서유무": const_check,
-        "품목리스트": lowest.get("품목리스트", []),
+        "품목리스트": lowest.get("품목리스트", []) if lowest else [],
         "_ai_model_used": model_name,
     }
 
@@ -1699,7 +1726,7 @@ def run_ai_analysis(files, req_type):
     contents = [
         f"🚨 [기준일] 오늘 날짜는 {today_str}입니다.\n",
         f"{extra_instruction}",
-        """아래 지침에 따라 첨부된 문서들의 원본 사실을 정확히 추출해 지정된 JSON 스키마로 응답해.
+        """아래 지침에 따라 첨부된 문서 전체(상단 표뿐 아니라 하단 비고·특이사항·각주·작은 글씨 안내문까지 빠짐없이)를 읽고, 원본 사실을 정확히 추출해 지정된 JSON 스키마로 응답해.
 
 ■ [문서 자동 판별 및 추출 원칙 (파일명 무관)]:
 1. 첨부 파일명이 'ㅅㄷ', 'ㅌㅅ', '1', '스캔' 등 임의의 이름이더라도, 파일 본문의 양식/텍스트를 직접 보고 문서 역할을 구분할 것:
@@ -1707,11 +1734,23 @@ def run_ai_analysis(files, req_type):
    - [통장사본]: 은행명, 예금주, 계좌번호가 적힌 통장 이미지/사본. (1개 PDF 내 여러 페이지에 사업자등록증과 통장사본이 함께 있는 경우 각 페이지를 개별 판별)
    - [견적서/비교견적서]: 공급자 정보, 품목, 단가, 공급가액, 세액, 총금액이 적힌 견적 문서. 모든 견적서를 빠짐없이 '견적서목록'에 각각 분리하여 담을 것.
    - [기안문/품의서/결재문서]: 대학/기관 내부 기안문, 시행일자, 결재선 등이 있는 문서는 내부 행정서류이므로 견적서목록에서 제외할 것.
+
 2. [핵심 추출 규칙]:
    - 사업자등록증/통장사본이 발견되면 견적서와 무관하게 해당 서류 본문의 정보(상호, 사업자번호, 대표자명, 예금주, 계좌번호, 은행명)를 그대로 추출할 것.
    - 통장사본_예금주에 상호와 대표자 성명이 함께 기재된 경우(예: '대신과학상사 정지섭', '최지운(아이맥스)') 누락 없이 모두 기재할 것.
    - 각 견적서의 '담당자/연락처/이메일'은 반드시 공급자(업체) 측 정보만 추출하고, 수신자/참조인 측(세종대학교·sejong.ac.kr 등) 연락처·이메일은 절대 넣지 말 것.
-   - 각 견적서의 '공급가액', '부가세', '총금액'(VAT 포함 최종 합계)은 문서에 적힌 그대로 정수로 기재하고, '발행일자'는 YYYY-MM-DD 형식, '유효기간문구'는 적혀 있는 원문 그대로 기재(미기재 시 빈 문자열 "").
+   - '발행일자': 견적서 작성일/발행일을 YYYY-MM-DD 형식으로 기재.
+   - '유효기간문구': 상단에 '유효기간' 칸이 따로 없더라도, **문서 하단 비고·특이사항·안내문까지 전체를 훑어** 유효기간 관련 문장(예: '본 견적서는 발행일로부터 15일간 유효합니다', '견적일로부터 2주', '금일로부터 30일 이내', '당월 말일까지', 'Valid for 30 days')을 **임의 계산하지 말고 원문 그대로** 옮겨 적을 것 (문서 전체 어디에도 유효기간 언급이 없을 때만 빈 문자열 "").
+   - '부가세별도여부' 및 금액('공급가액', '부가세', '총금액'):
+     · 문서에 적힌 숫자 그대로 정수로 기재할 것.
+     · 합계란이나 하단 비고에 '부가세 별도 / VAT 별도 / VAT Excluded / 세액 미포함'이 적혀 있으면 '부가세별도여부'를 반드시 '별도'로 기재할 것 (부가세가 합산돼 있거나 '부가세 포함'이면 '포함', '면세/영세율'이면 '면세/영세', 표기가 전혀 없으면 '미기재').
+     · 부가세 별도 견적서라 세액이 안 적혀 있으면 억지로 10%를 더하지 말고 문서 숫자를 그대로 적은 뒤 '부가세별도여부'를 '별도'로 표시할 것(시스템이 자동 환산함).
+   - '납기조건': 납품기한, 제작·수입 소요기간, 설치 일정 등 납기 관련 문구를 원문 의미 그대로 기재 (없으면 "").
+   - '결제조건': 선금/선급금/계약금/착수금/중도금/선입금 요구, 카드결제 불가, 세금계산서 발행 및 입금 기한 등 결제·대금 조건을 기재 (없으면 "").
+   - '금액변동조건': 환율 변동 시 재견적, 싯가/시세 변동, 운송비·배송비·설치비·하차비·관세·통관비·출장비 별도, 현장 여건에 따른 추가비용 발생 등 **최종 계약금액이 변동될 소지가 있는 조건**을 모두 기재 (없으면 "").
+   - '계약특이사항_목록' & '비고_원문' (개방형 추출 — 아래 예시에 한정하지 말 것!):
+     · 위 항목 외에도 계약 체결·금액 확정·납품·설치·검수·A/S·하자보수·주문제작 취소/반품 불가·위약금·발주처 사전 준비사항(전원/배관/공간 등)·SW 라이선스 기간·정품/독점공급 조건 등 **구매 계약 담당자가 계약 전에 반드시 알아야 할 특이사항은 예시에 없더라도 빠짐없이** '계약특이사항_목록'에 항목별로 정리할 것.
+     · 견적서 하단의 비고·특이사항·참고사항·안내문 텍스트 원문 전체를 '비고_원문'에 생략 없이 그대로 담을 것.
    - '동일규격확인': 복수 견적서 간 동일 물품이면 '예', 다르면 '아니오(사유)', 견적서가 1장뿐이면 '단일견적'.
    - '공사확인서유무': '시설공사 확인서' 또는 '장비설치 확인서'가 있으면 '예', 없으면 '아니오', 비슷한 문서가 있으면 '확인요망'.
 """
@@ -1759,105 +1798,120 @@ def run_ai_analysis(files, req_type):
             
     fallback_chain = AI_FALLBACK_MODELS
     failure_history = []
+    active_keys = API_KEY_POOL if API_KEY_POOL else ([API_KEY] if API_KEY else [])
     
     for model_name, max_retries in fallback_chain:
-        for attempt in range(max_retries):
-            attempt_label = f"{model_name} (시도 {attempt+1}/{max_retries})"
-            try:
-                response = ai_client.models.generate_content(model=model_name, contents=contents, config=gen_config)
-                
-                resp_text = ""
-                finish_reason = None
-                
-                if hasattr(response, 'candidates') and response.candidates:
-                    cand = response.candidates[0]
-                    finish_reason = getattr(cand, 'finish_reason', None)
-                    if hasattr(finish_reason, 'name'):
-                        finish_reason = finish_reason.name
-                    elif finish_reason is not None:
-                        finish_reason = str(finish_reason)
-
+        for key_idx, active_key in enumerate(active_keys):
+            cur_client = _get_ai_client(active_key)
+            key_tag = f" [키#{key_idx+1}]" if len(active_keys) > 1 else ""
+            rotate_next_key = False
+            for attempt in range(max_retries):
+                attempt_label = f"{model_name}{key_tag} (시도 {attempt+1}/{max_retries})"
                 try:
-                    resp_text = response.text or ""
-                except Exception as text_e:
-                    log(f"⚠️ {attempt_label} text 추출 불가: {text_e} (finish_reason: {finish_reason})")
-                    is_safety = "SAFETY" in str(finish_reason).upper() or "SAFETY" in str(text_e).upper()
-                    failure_history.append({
-                        "model": model_name,
-                        "attempt": attempt + 1,
-                        "type": "SAFETY_BLOCKED" if is_safety else "CONTENT_BLOCKED",
-                        "summary": f"🛑 안전 정책(Safety Filter)에 의해 응답 생성이 차단되었습니다. (사유: {finish_reason})" if is_safety else f"⚠️ 응답 본문을 읽을 수 없습니다. (사유: {finish_reason or text_e})",
-                        "error": f"finish_reason: {finish_reason}, 에러: {str(text_e)}",
-                        "response_text": ""
-                    })
-                    break
+                    response = cur_client.models.generate_content(model=model_name, contents=contents, config=gen_config)
+                    
+                    resp_text = ""
+                    finish_reason = None
+                    
+                    if hasattr(response, 'candidates') and response.candidates:
+                        cand = response.candidates[0]
+                        finish_reason = getattr(cand, 'finish_reason', None)
+                        if hasattr(finish_reason, 'name'):
+                            finish_reason = finish_reason.name
+                        elif finish_reason is not None:
+                            finish_reason = str(finish_reason)
 
-                if resp_text.strip():
-                    parsed = safe_json_load(resp_text.strip())
-                    if parsed:
-                        normalized = _normalize_ai_extraction(parsed, model_name=model_name)
-                        log(f"✅ AI 분석 성공: {model_name} (시도 {attempt+1})")
-                        return normalized, []
-                    else: 
-                        log(f"⚠️ {attempt_label} JSON 파싱 실패 (응답 텍스트 길이: {len(resp_text)})")
+                    try:
+                        resp_text = response.text or ""
+                    except Exception as text_e:
+                        log(f"⚠️ {attempt_label} text 추출 불가: {text_e} (finish_reason: {finish_reason})")
+                        is_safety = "SAFETY" in str(finish_reason).upper() or "SAFETY" in str(text_e).upper()
                         failure_history.append({
                             "model": model_name,
                             "attempt": attempt + 1,
-                            "type": "PARSE_ERROR",
-                            "summary": "⚠️ 제미나이가 응답했으나, 시스템 규격(JSON)이 아닌 일반 텍스트/안내문으로 답변하여 자동 분석에 실패했습니다.",
-                            "error": "JSON 파싱 불가 (중괄호 { } 형태의 유효한 JSON 없음)",
-                            "response_text": resp_text.strip()
+                            "type": "SAFETY_BLOCKED" if is_safety else "CONTENT_BLOCKED",
+                            "summary": f"🛑 안전 정책(Safety Filter)에 의해 응답 생성이 차단되었습니다. (사유: {finish_reason})" if is_safety else f"⚠️ 응답 본문을 읽을 수 없습니다. (사유: {finish_reason or text_e})",
+                            "error": f"finish_reason: {finish_reason}, 에러: {str(text_e)}",
+                            "response_text": ""
                         })
-                else:
+                        break
+
+                    if resp_text.strip():
+                        parsed = safe_json_load(resp_text.strip())
+                        if parsed:
+                            normalized = _normalize_ai_extraction(parsed, model_name=model_name)
+                            log(f"✅ AI 분석 성공: {model_name}{key_tag} (시도 {attempt+1})")
+                            return normalized, []
+                        else: 
+                            log(f"⚠️ {attempt_label} JSON 파싱 실패 (응답 텍스트 길이: {len(resp_text)})")
+                            failure_history.append({
+                                "model": model_name,
+                                "attempt": attempt + 1,
+                                "type": "PARSE_ERROR",
+                                "summary": "⚠️ 제미나이가 응답했으나, 시스템 규격(JSON)이 아닌 일반 텍스트/안내문으로 답변하여 자동 분석에 실패했습니다.",
+                                "error": "JSON 파싱 불가 (중괄호 { } 형태의 유효한 JSON 없음)",
+                                "response_text": resp_text.strip()
+                            })
+                    else:
+                        failure_history.append({
+                            "model": model_name,
+                            "attempt": attempt + 1,
+                            "type": "EMPTY_RESPONSE",
+                            "summary": f"⚠️ 제미나이 응답 내용이 비어 있습니다. (finish_reason: {finish_reason})",
+                            "error": f"빈 텍스트 응답 (finish_reason: {finish_reason})",
+                            "response_text": ""
+                        })
+                except Exception as e: 
+                    err_str = str(e)
+                    log(f"⚠️ AI 호출 실패 ({attempt_label}): {err_str}")
+                    
+                    lower_err = err_str.lower()
+                    if "429" in err_str or "resource_exhausted" in lower_err or "quota" in lower_err or "rate limit" in lower_err:
+                        err_type = "QUOTA_EXCEEDED"
+                        summary = f"🚨 할당량/한도 초과 (429): '{model_name}'{key_tag} 분당 요청 수(RPM) 또는 일일 무료 한도에 도달했습니다."
+                    elif "503" in err_str or "unavailable" in lower_err or "high demand" in lower_err:
+                        err_type = "SERVICE_UNAVAILABLE"
+                        summary = f"⏳ 서버 일시 혼잡 (503): '{model_name}' 응답 지연/과부하로 다음 모델로 전환합니다."
+                    elif "403" in err_str and "leaked" in lower_err:
+                        err_type = "AUTH_ERROR"
+                        summary = f"🚨 API 키 유출 차단 (403 Leaked){key_tag}: 등록된 GEMINI_API_KEY가 구글 보안 시스템에 의해 차단되었습니다. 새 키를 발급받아 교체해주세요."
+                    elif "401" in err_str or "403" in err_str or "permission_denied" in lower_err or "api_key" in lower_err:
+                        err_type = "AUTH_ERROR"
+                        summary = f"🔑 API 인증 실패 (401/403){key_tag}: GEMINI_API_KEY가 유효하지 않거나 권한이 없습니다."
+                    elif "404" in err_str or "not_found" in lower_err:
+                        err_type = "MODEL_NOT_FOUND"
+                        summary = f"🔍 모델 미지원/미발견 (404 NOT_FOUND): '{model_name}' 모델을 사용할 수 없습니다."
+                    elif "413" in err_str or "too large" in lower_err or "payload" in lower_err:
+                        err_type = "PAYLOAD_TOO_LARGE"
+                        summary = "📦 용량/토큰 초과: 첨부파일 용량이 너무 크거나 1회 토큰 한도를 초과했습니다."
+                    elif "safety" in lower_err:
+                        err_type = "SAFETY_BLOCKED"
+                        summary = "🛑 안전 정책(Safety Filter)에 의해 요청이 차단되었습니다."
+                    else:
+                        err_type = "API_ERROR"
+                        summary = f"❗ 서버/API 호출 오류 ({type(e).__name__}): {err_str[:180]}"
+
                     failure_history.append({
                         "model": model_name,
                         "attempt": attempt + 1,
-                        "type": "EMPTY_RESPONSE",
-                        "summary": f"⚠️ 제미나이 응답 내용이 비어 있습니다. (finish_reason: {finish_reason})",
-                        "error": f"빈 텍스트 응답 (finish_reason: {finish_reason})",
+                        "type": err_type,
+                        "summary": summary,
+                        "error": err_str,
                         "response_text": ""
                     })
-            except Exception as e: 
-                err_str = str(e)
-                log(f"⚠️ AI 호출 실패 ({attempt_label}): {err_str}")
-                
-                lower_err = err_str.lower()
-                if "429" in err_str or "resource_exhausted" in lower_err or "quota" in lower_err or "rate limit" in lower_err:
-                    err_type = "QUOTA_EXCEEDED"
-                    summary = f"🚨 할당량/한도 초과 (429): '{model_name}' 분당 요청 수(RPM) 또는 일일 무료 한도에 도달했습니다."
-                elif "503" in err_str or "unavailable" in lower_err or "high demand" in lower_err:
-                    err_type = "SERVICE_UNAVAILABLE"
-                    summary = f"⏳ 서버 일시 혼잡 (503): '{model_name}' 응답 지연/과부하로 다음 모델로 전환합니다."
-                elif "401" in err_str or "403" in err_str or "permission_denied" in lower_err or "api_key" in lower_err:
-                    err_type = "AUTH_ERROR"
-                    summary = "🔑 API 인증 실패 (401/403): GEMINI_API_KEY가 유효하지 않거나 권한이 없습니다."
-                elif "404" in err_str or "not_found" in lower_err:
-                    err_type = "MODEL_NOT_FOUND"
-                    summary = f"🔍 모델 미지원/미발견 (404 NOT_FOUND): '{model_name}' 모델을 사용할 수 없습니다."
-                elif "413" in err_str or "too large" in lower_err or "payload" in lower_err:
-                    err_type = "PAYLOAD_TOO_LARGE"
-                    summary = "📦 용량/토큰 초과: 첨부파일 용량이 너무 크거나 1회 토큰 한도를 초과했습니다."
-                elif "safety" in lower_err:
-                    err_type = "SAFETY_BLOCKED"
-                    summary = "🛑 안전 정책(Safety Filter)에 의해 요청이 차단되었습니다."
-                else:
-                    err_type = "API_ERROR"
-                    summary = f"❗ 서버/API 호출 오류 ({type(e).__name__}): {err_str[:180]}"
-
-                failure_history.append({
-                    "model": model_name,
-                    "attempt": attempt + 1,
-                    "type": err_type,
-                    "summary": summary,
-                    "error": err_str,
-                    "response_text": ""
-                })
-                if err_type in ("AUTH_ERROR", "PAYLOAD_TOO_LARGE"):
-                    return None, failure_history
-                if err_type in ("QUOTA_EXCEEDED", "SERVICE_UNAVAILABLE", "MODEL_NOT_FOUND", "SAFETY_BLOCKED"):
-                    break
-                if attempt + 1 < max_retries:
-                    time.sleep(1)
+                    if err_type == "PAYLOAD_TOO_LARGE":
+                        return None, failure_history
+                    if err_type in ("QUOTA_EXCEEDED", "AUTH_ERROR") and key_idx + 1 < len(active_keys):
+                        rotate_next_key = True
+                        break
+                    if err_type == "AUTH_ERROR":
+                        return None, failure_history
+                    if err_type in ("QUOTA_EXCEEDED", "SERVICE_UNAVAILABLE", "MODEL_NOT_FOUND", "SAFETY_BLOCKED"):
+                        break
+                    if attempt + 1 < max_retries:
+                        time.sleep(1)
+            if not rotate_next_key:
+                break
 
     log("🚨 모든 Fallback 모델 호출 실패. 수동 입력 모드로 전환합니다.")
     return None, failure_history
@@ -2599,14 +2653,19 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
             if "p_req" not in st.session_state: st.session_state["p_req"] = ""
             if "p_fin" not in st.session_state: st.session_state["p_fin"] = ""
             if "p_itm" not in st.session_state: st.session_state["p_itm"] = ""
+            _erp_v = st.session_state.setdefault("erp_input_ver", 0)
+            _req_k, _fin_k, _itm_k = f"erp_req_{_erp_v}", f"erp_fin_{_erp_v}", f"erp_itm_{_erp_v}"
+            if _req_k not in st.session_state: st.session_state[_req_k] = st.session_state["p_req"]
+            if _fin_k not in st.session_state: st.session_state[_fin_k] = st.session_state["p_fin"]
+            if _itm_k not in st.session_state: st.session_state[_itm_k] = st.session_state["p_itm"]
             
-            raw_req = st.text_area("1️⃣ 구매요청서 전체", height=120, value=st.session_state["p_req"])
+            raw_req = st.text_area("1️⃣ 구매요청서 전체", height=120, key=_req_k)
             st.session_state["p_req"] = raw_req
             
-            raw_fin = st.text_area("2️⃣ 재원내역 행", height=60, value=st.session_state["p_fin"])
+            raw_fin = st.text_area("2️⃣ 재원내역 행", height=60, key=_fin_k)
             st.session_state["p_fin"] = raw_fin
             
-            raw_itm = st.text_area("3️⃣ 물품/용역내역 행", height=80, value=st.session_state["p_itm"])
+            raw_itm = st.text_area("3️⃣ 물품/용역내역 행", height=80, key=_itm_k)
             st.session_state["p_itm"] = raw_itm
             
     with col_in2:
@@ -2730,6 +2789,10 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         return True, b_data['req_no']
 
     def reset_all_state():
+        old_v = st.session_state.get("erp_input_ver", 0)
+        for wk in (f"erp_req_{old_v}", f"erp_fin_{old_v}", f"erp_itm_{old_v}"):
+            st.session_state.pop(wk, None)
+        st.session_state["erp_input_ver"] = old_v + 1
         st.session_state["p_req"] = ""  
         st.session_state["p_fin"] = ""
         st.session_state["p_itm"] = ""
@@ -2863,8 +2926,21 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
             has_model_nf = any(e.get("type") == "MODEL_NOT_FOUND" for e in ai_errors)
             has_payload = any(e.get("type") == "PAYLOAD_TOO_LARGE" for e in ai_errors)
             
-            # 1. 사용자가 바로 원인을 알 수 있는 핵심 진단 배너
-            if has_quota:
+            # 1. 사용자가 바로 원인을 알 수 있는 핵심 진단 배너 (인증/유출 키 오류 최우선 표시)
+            has_leaked = any("유출" in str(e.get("summary", "")) or "leaked" in str(e.get("error", "")).lower() for e in ai_errors)
+            if has_auth:
+                if has_leaked:
+                    st.error(
+                        "🚨 **AI 자동 분석 실패 원인: [API 키 유출 차단 (403 Leaked)]**\n\n"
+                        "등록된 `GEMINI_API_KEY`가 구글 보안 시스템에 의해 유출 차단되었습니다. "
+                        "Google AI Studio에서 새 키를 발급받아 `.env` 또는 Streamlit Cloud `Secrets`에 교체해주세요."
+                    )
+                else:
+                    st.error(
+                        "🔑 **AI 자동 분석 실패 원인: [API 키 인증 실패 (401/403)]**\n\n"
+                        ".env 또는 Streamlit Cloud Secrets의 GEMINI_API_KEY가 올바르지 않거나 만료되었습니다. API 키 설정을 확인해주세요."
+                    )
+            elif has_quota:
                 st.error(
                     "🚨 **AI 자동 분석 실패 원인: [API 사용량/한도 초과 (429 Quota Exceeded)]**\n\n"
                     "Google Gemini API의 **분당 호출 수(RPM) 또는 일일 무료 토큰 한도**에 도달하여 구글 서버가 분석을 거절했습니다.\n\n"
@@ -2877,11 +2953,6 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                     "🛑 **AI 자동 분석 실패 원인: [구글 안전 정책(Safety Filter) 차단]**\n\n"
                     "첨부된 서류 또는 텍스트가 Google AI의 안전 정책(개인정보, 민감정보 등) 기준에 감지되어 분석 생성이 차단되었습니다.\n\n"
                     "💡 **해결/대응 방법**: 서류 내 민감정보(주민등록번호 등)를 가린 뒤 재시도하시거나 아래 수동 모드를 이용하세요."
-                )
-            elif has_auth:
-                st.error(
-                    "🔑 **AI 자동 분석 실패 원인: [API 키 인증 실패 (401/403)]**\n\n"
-                    ".env 파일의 GEMINI_API_KEY가 올바르지 않거나 만료되었습니다. API 키 설정을 확인해주세요."
                 )
             elif has_parse:
                 st.warning(
@@ -2923,40 +2994,47 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
             extra_instruction = "🚨 이 건은 '공사' 건입니다. 첨부 서류 중 '시설공사 확인서' 또는 '장비설치 확인서'가 반드시 포함되어야 하므로 이를 꼼꼼히 확인하세요.\n" if req_type == "🏗️ 공사" else ""
             
             fallback_prompt = (
-                f"🚨 [기준일] 오늘 날짜는 {today_str}입니다. 만료일자 계산 시 참고하세요.\n"
+                f"🚨 [기준일] 오늘 날짜는 {today_str}입니다.\n"
                 f"{extra_instruction}"
-                "아래 지침에 따라 첨부된 문서들을 분석하고, 반드시 순수한 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 설명 텍스트를 넣지 마.\n\n"
+                "아래 지침에 따라 첨부된 문서 전체(상단 표뿐 아니라 하단 비고·특이사항·각주·작은 글씨 안내문까지 빠짐없이)를 읽고, 반드시 순수한 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 설명 텍스트를 넣지 마.\n\n"
                 "■ [문서 자동 판별 및 추출 원칙 (파일명 무관)]:\n"
-                "1. 첨부 파일명이 'ㅅㄷ', 'ㅌㅅ', '1', '스캔' 등 임의의 이름이더라도, 파일 본문의 양식/텍스트를 직접 보고 문서 역할을 구분할 것:\n"
-                "   - [사업자등록증]: 국세청 양식, '등록번호', '법인명(상호)', '대표자', '개업연월일', '사업장소재지' 등이 적힌 서식.\n"
-                "   - [통장사본]: 은행명, 예금주, 계좌번호가 적힌 통장 이미지/사본. (1개 PDF 내 여러 페이지에 사업자등록증과 통장사본이 함께 있는 경우 각 페이지를 개별 판별)\n"
-                "   - [견적서/비교견적서]: 공급자 정보, 품목, 단가, 공급가액, 세액, 총금액이 적힌 견적 문서.\n"
-                "   - [기안문/품의서/결재문서]: 대학/기관 내부 기안문, 시행일자, 결재선 등이 있는 문서는 내부 행정서류이므로 견적 비교 대상에서 제외할 것.\n"
-                "2. [핵심] 첨부 문서 중 '사업자등록증'과 '통장사본' 양식이 단 1장이라도 발견되면, 견적서 최저가 선정 여부와 관계없이 해당 서류 본문의 정보(상호, 사업자번호, 대표자명, 예금주, 계좌번호, 은행명)를 무조건 독립 추출하여 아래 JSON 필드에 정확히 채울 것.\n\n"
+                "1. 파일명이 임의의 이름이더라도 본문 양식을 직접 보고 [사업자등록증], [통장사본], [견적서/비교견적서]를 구분하고, 대학 내부 기안문/품의서는 견적서목록에서 제외할 것.\n"
+                "2. 사업자등록증·통장사본이 있으면 견적서와 무관하게 독립 추출하며, 통장 예금주에 상호+대표자가 함께 적혀 있으면 모두 기재할 것.\n"
+                "3. 견적서 상단에 유효기간 칸이 없더라도 하단 비고·특이사항의 '발행일로부터 며칠 유효', '견적일로부터 2주', 'Valid for 30 days' 같은 문장을 임의 계산하지 말고 '유효기간문구'에 원문 그대로 적을 것(없으면 \"\").\n"
+                "4. 부가세 별도/미포함 견적서는 문서 숫자를 그대로 적고 '부가세별도여부'를 '별도'로 표시할 것(시스템이 10% 자동 환산함).\n"
+                "5. 납기, 선금/선급금/결제조건, 환율·운송·설치비 등 금액 변동 소지 및 그 외 계약 체결 전 알아야 할 모든 특이사항은 빠짐없이 '계약특이사항_목록'과 '비고_원문'에 담을 것.\n\n"
                 "{\n"
-                '  "사업자등록증_상호명": "첨부된 사업자등록증 상의 \'법인명(단체명)\' 또는 \'상호\' (사업자등록증이 없으면 견적서 상호)",\n'
-                '  "사업자등록증_등록번호": "첨부된 사업자등록증 상의 사업자등록번호 (반드시 000-00-00000 형식)",\n'
-                '  "사업자등록증_대표자명": "첨부된 사업자등록증 상의 대표자 성명",\n'
-                '  "통장사본_예금주": "첨부된 통장사본 상의 예금주명 (상호와 대표자 성명이 함께 기재된 경우 예: \'대신과학상사 정지섭\', \'최지운(아이맥스)\'처럼 누락 없이 모두 기재)",\n'
-                '  "통장사본_계좌번호": "첨부된 통장사본 상의 계좌번호",\n'
-                '  "통장사본_은행명": "첨부된 통장사본 상의 은행명",\n'
-                '  "업체명": "최종 선정된 업체명 (사업자등록증 상호 우선)",\n'
-                '  "사업자번호": "최종 선정 업체의 사업자번호 (사업자등록증 번호 우선, 000-00-00000 형식)",\n'
-                '  "대표자명": "사업자등록증 상의 대표자 성명",\n'
-                '  "담당자": "최저가 업체의 견적 담당자명",\n'
-                '  "연락처": "최저가 업체 담당자의 010 전화번호 (없으면 대표번호)",\n'
-                '  "이메일": "최저가 업체의 이메일",\n'
-                '  "예금주": "통장사본의 예금주명 (상호와 대표자명이 함께 있으면 누락 없이 모두 기재)",\n'
-                '  "계좌번호": "통장사본의 계좌번호",\n'
-                '  "비교견적리스트": [ {"업체명": "A업체", "사업자번호": "123-45-67890", "제출금액": 10000}, {"업체명": "B업체", "사업자번호": "987-65-43210", "제출금액": 12000} ],\n'
-                '  "최저가판단과정": "위 비교견적리스트를 바탕으로 가장 금액이 낮은 업체를 최종 선정하는 과정을 짧게 작성",\n'
-                '  "수신자명확인": "첨부된 모든 견적서(비교견적서 포함)의 수신자가 모두 \'세종대학교 산학협력단\' 명의가 맞으면 \'예\', 하나라도 누락되거나 다르면 \'아니오(사유)\'",\n'
-                '  "만료일자": "견적서 본문에 유효기간 만료일이 명시적으로 적혀 있는 경우에만 계산하여 YYYY-MM-DD 형식으로 기재. 본문에 유효기간이 없거나 비어있는 경우 절대로 임의 계산하지 말고 반드시 \'무기한\'으로 기재할 것",\n'
+                '  "사업자등록증_상호명": "사업자등록증 상 법인명/상호 (없으면 빈칸)",\n'
+                '  "사업자등록증_등록번호": "000-00-00000 형식 (없으면 빈칸)",\n'
+                '  "사업자등록증_대표자명": "대표자 성명 (없으면 빈칸)",\n'
+                '  "통장사본_예금주": "통장 예금주 원문 그대로 (상호+대표자 누락 금지)",\n'
+                '  "통장사본_계좌번호": "계좌번호",\n'
+                '  "통장사본_은행명": "은행명",\n'
+                '  "견적서목록": [\n'
+                "    {\n"
+                '      "업체명": "공급자 상호",\n'
+                '      "사업자번호": "000-00-00000",\n'
+                '      "대표자명": "대표자 성명",\n'
+                '      "담당자": "공급자 측 견적 담당자명 (수신자/교수님 제외)",\n'
+                '      "연락처": "공급자 측 연락처",\n'
+                '      "이메일": "공급자 측 이메일 (sejong.ac.kr 제외)",\n'
+                '      "수신자": "견적서에 적힌 수신자 원문 그대로",\n'
+                '      "발행일자": "YYYY-MM-DD",\n'
+                '      "유효기간문구": "상단/하단 비고 포함 유효기간 문구 원문 그대로 (없으면 빈칸)",\n'
+                '      "부가세별도여부": "포함 | 별도 | 면세/영세 | 미기재 중 택1",\n'
+                '      "납기조건": "납기·제작·수입 소요기간 원문 (없으면 빈칸)",\n'
+                '      "결제조건": "선금/선급금/계약금/입금조건 등 (없으면 빈칸)",\n'
+                '      "금액변동조건": "환율변동/운송·설치·관세 별도 등 금액 변동 소지 문구 (없으면 빈칸)",\n'
+                '      "계약특이사항_목록": ["A/S, 취소불가, 사전준비사항 등 계약 전 알아야 할 특이사항을 항목별로 정리"],\n'
+                '      "비고_원문": "견적서 하단 비고·특이사항·안내문 원문 전체",\n'
+                '      "공급가액": 0,\n'
+                '      "부가세": 0,\n'
+                '      "총금액": 0,\n'
+                '      "품목리스트": [ {"품명": "품명", "수량": 1, "단가": 1000, "금액": 1000} ]\n'
+                "    }\n"
+                "  ],\n"
                 '  "동일규격확인": "복수 견적서 간 동일 물품이면 \'예\', 다르면 \'아니오(사유)\', 1장뿐이면 \'단일견적\'",\n'
-                '  "사업자일치여부": "최저가(최종 선정) 견적서와 사업자등록증 상의 정보가 일치하면 \'예\', 다르면 \'아니오(사유)\'",\n'
-                '  "총금액": "최종 선정된 업체의 견적 총액 (반드시 부가가치세/VAT 포함된 최종 합계 금액을 숫자로만 기재)",\n'
-                '  "공사확인서유무": "첨부 파일 중 \'시설공사\' 또는 \'장비설치 확인서\' 문서가 있으면 \'예\', 없으면 \'아니오\', 비슷한 문서가 있으면 \'확인요망\'",\n'
-                '  "품목리스트": [ {"품명": "품명 텍스트", "수량": 1, "단가": 1000, "금액": 1000} ]\n'
+                '  "공사확인서유무": "\'시설공사 확인서\' 또는 \'장비설치 확인서\'가 있으면 \'예\', 없으면 \'아니오\', 비슷한 문서가 있으면 \'확인요망\'"\n'
                 "}"
             )
 
@@ -2980,6 +3058,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                             if parsed_manual:
                                 if isinstance(parsed_manual, list) and len(parsed_manual) > 0:
                                     parsed_manual = parsed_manual[0]
+                                parsed_manual = _normalize_ai_extraction(parsed_manual, model_name="manual")
                                 st.session_state[SESSION_AI_KEY] = parsed_manual
                                 st.session_state['api_failed'] = False
                                 st.session_state['ai_errors'] = []
@@ -3042,6 +3121,19 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         ai = st.session_state.get(SESSION_AI_KEY, {})
         if isinstance(ai, list): ai = ai[0] if len(ai) > 0 else {} 
 
+        # 동일과제·동일업체 1개월 이내 전체 구매요구번호 합산 검증 (반려 사유 자동 생성에도 즉시 반영)
+        curr_ven = st.session_state.get("req_in_ven") or (ai.get('사업자등록증_상호명') or ai.get('업체명', '') if ai else '')
+        curr_biz = st.session_state.get("req_in_biz") or (ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '') if ai else '')
+        curr_p_no = base_data.get('p_no', '')
+        curr_req_no = base_data.get('req_no', '')
+        split_res = check_split_procurement_risk(
+            curr_p_no, curr_ven, curr_biz, curr_req_no, total_amt, return_detail=True
+        )
+        dup_warns = split_res["warn_msgs"]
+        dup_total = split_res["combined_total"]
+        dup_matches = split_res["matches"]
+        split_reject_reason = split_res["reject_reason"]
+
         if up_files or ai:
             def format_bizno(bizno):
                 clean_b = re.sub(r'[^\d]', '', str(bizno))
@@ -3087,9 +3179,15 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 nts_status_res = " / ".join(nts_reports) if nts_reports else "⚠️ 사업자번호 미검출 (전체 조회 불가)"
                 
                 exp_date_str = str(ai.get('만료일자', '')).strip()
-                v_exp_result = "⚠️ 유효기간 확인불가 (직접 확인 필요)"
+                exp_basis = str(ai.get('유효기간근거', '')).strip()
+                basis_suffix = f" | 근거: {exp_basis}" if exp_basis else ""
+                v_exp_result = (
+                    f"⚠️ 유효기간 확인불가 (원문: '{exp_date_str}' — 직접 확인 필요)"
+                    if exp_date_str and not is_missing(exp_date_str)
+                    else "⚠️ 유효기간 확인불가 (직접 확인 필요)"
+                )
                 
-                if any(kw in exp_date_str for kw in ["무기한", "미기재", "없음", "해당없음", "별도 표기 없음", "공란"]):
+                if any(exp_date_str == kw or (len(exp_date_str) <= 12 and kw in exp_date_str) for kw in ["무기한", "미기재", "없음", "해당없음", "별도 표기 없음", "공란"]):
                     v_exp_result = "✅ 통과 (유효기간 별도 표기 없음 - 무기한 인정)"
                 elif not is_missing(exp_date_str):
                     match = re.search(r'\d{4}-\d{2}-\d{2}', exp_date_str)
@@ -3099,11 +3197,33 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                             today = today_kst()
                             days_left = (exp_date - today).days
                             
-                            if days_left >= 7: v_exp_result = f"✅ 통과 (만료일: {match.group()}, {days_left}일 남음)"
+                            if days_left >= 7:
+                                v_exp_result = f"✅ 통과 (만료일: {match.group()}, {days_left}일 남음{basis_suffix})"
                             else:
-                                v_exp_result = f"🚨 아니오 (만료일: {match.group()}, {days_left}일 남음 - 7일 미만)"
-                                auto_reject_reasons.append("견적서 유효기간 7일 미만")
-                        except: pass
+                                v_exp_result = f"🚨 아니오 (만료일: {match.group()}, {days_left}일 남음 - 7일 미만{basis_suffix})"
+                                auto_reject_reasons.append(f"견적서 유효기간 7일 미만 (만료일: {match.group()}, {days_left}일 남음)")
+                        except Exception:
+                            pass
+
+                # 비교견적서(차순위) 유효기간 만료/7일 미만 여부도 함께 경고
+                comp_exp_warns = []
+                for cq in ai.get('비교견적_유효기간목록', []) or []:
+                    if cq.get('최저가여부'):
+                        continue
+                    c_exp = str(cq.get('만료일자', '')).strip()
+                    c_m = re.search(r'\d{4}-\d{2}-\d{2}', c_exp)
+                    if c_m:
+                        try:
+                            c_dt = datetime.datetime.strptime(c_m.group(), '%Y-%m-%d').date()
+                            c_left = (c_dt - today_kst()).days
+                            if c_left < 7:
+                                comp_exp_warns.append(f"{cq.get('업체명', '비교업체')}(만료 {c_m.group()}, {c_left}일 남음)")
+                        except Exception:
+                            pass
+                comp_exp_line = (
+                    f"\n- **비교견적 유효기간 주의:** ⚠️ {', '.join(comp_exp_warns)} — 계약 체결 전 비교견적 효력 확인 요망"
+                    if comp_exp_warns else ""
+                )
 
                 biz_match = str(ai.get('사업자일치여부', '미검출'))
                 if "아니오" in biz_match: auto_reject_reasons.append("견적서와 사업자등록증 상의 업체 정보 불일치")
@@ -3134,20 +3254,48 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
 
                 quotes_list = ai.get('비교견적리스트', [])
                 if quotes_list:
-                    q_texts = [f"{q.get('업체명', '미상')}({safe_int(q.get('제출금액', 0)):,}원)" for q in quotes_list]
+                    def _fmt_cmp_q(q):
+                        v_tag = " [VAT가산]" if q.get('부가세자동가산여부') else ""
+                        return f"{q.get('업체명', '미상')}({safe_int(q.get('제출금액', 0)):,}원{v_tag})"
+                    q_texts = [_fmt_cmp_q(q) for q in quotes_list]
                     quotes_res = f"\n- **단가비교:** ⚖️ {', '.join(q_texts)}"
                 else:
                     quotes_res = "\n- **단가비교:** ⚠️ 단일견적 또는 비교견적서 미검출"
 
+                caveat_info = _shared_analyze_quote_contract_caveats(
+                    ai, project_end_str=prj_end_str, today=today_kst()
+                )
+                caveat_summary_line = ""
+                if caveat_info["alerts"]:
+                    caveat_summary_line = f"\n- **계약특이사항:** ⚠️ 주의 조건 **{len(caveat_info['alerts'])}건** 감지 (아래 상세 카드 반드시 확인)"
+                elif caveat_info["details"]:
+                    caveat_summary_line = f"\n- **계약특이사항:** 📌 확인 항목 {len(caveat_info['details'])}건 추출 (아래 상세 카드 참고)"
+
+                split_res_line = ""
+                if split_reject_reason:
+                    auto_reject_reasons.append(split_reject_reason)
+                    split_res_line = (
+                        f"\n- **누적금액검증:** 🚨 **1개월 이내 2,200만 원 초과 — 반려 대상** "
+                        f"(기존 {len(dup_matches)}건 합계 {split_res['past_total']:,}원 + 현재 {total_amt:,}원 = 총 {dup_total:,}원)"
+                    )
+                elif dup_matches:
+                    split_res_line = (
+                        f"\n- **누적금액검증:** ⚠️ 1개월 이내 동일과제·동일업체 기존 {len(dup_matches)}건 감지 "
+                        f"(누적 총 {dup_total:,}원 / 2,200만 원 이하)"
+                    )
+
                 report_text = (
                     f"- **산단명의:** {ai.get('수신자명확인', '미검출')}\n"
                     f"- **국세청조회:** {nts_status_res}\n"  
-                    f"- **유효기간:** {v_exp_result}\n"
+                    f"- **유효기간:** {v_exp_result}"
+                    f"{comp_exp_line}\n"
                     f"- **동일규격:** {ai.get('동일규격확인', '미검출')}"
                     f"{quotes_res}\n"
                     f"- **사업자일치:** {biz_match}\n"
                     f"- **예금주검증:** {acc_match_res}"
                     f"{const_res}"
+                    f"{caveat_summary_line}"
+                    f"{split_res_line}"
                 )
                 
                 if auto_reject_reasons:
@@ -3159,13 +3307,44 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 else:
                     st.info(f"#### 🤖 AI 서류 검증 통과\n{report_text}")
 
+                if caveat_info["has_any"]:
+                    with st.container(border=True):
+                        st.markdown("##### 📋 견적서 계약 특이사항 · 조건 확인 (납기 / 선금 / 부가세 / 금액변동 등)")
+                        if caveat_info["alerts"]:
+                            st.warning(
+                                "🚨 **[계약 체결 전 필수 확인 조건]**\n\n"
+                                + "\n".join([f"- {a}" for a in caveat_info["alerts"]])
+                            )
+                        if caveat_info["details"]:
+                            st.markdown("\n".join([f"- {d}" for d in caveat_info["details"]]))
+                        if caveat_info["raw_notes"]:
+                            with st.expander("📝 견적서 하단 비고·특이사항 원문 전체 보기", expanded=False):
+                                st.text(caveat_info["raw_notes"])
+
                 ai_amt_raw = ai.get('총금액', '미검출')
+                vat_auto_added = bool(ai.get('부가세자동가산여부', False))
+                stated_tot_val = safe_int(ai.get('표기총금액', 0))
+                added_vat_val = safe_int(ai.get('가산부가세액', 0))
                 if is_missing(ai_amt_raw):
                     st.warning("⚠️ 견적서 금액 미검출 (AI 결과 없음)")
                 else:
                     ai_amt = parse_amount(ai_amt_raw)
-                    if ai_amt == 0: st.warning(f"⚠️ 금액 파싱 실패 (원본: {ai_amt_raw}) - 직접 확인하세요.")
-                    elif ai_amt == total_amt: st.success(f"⚖️ **[금액 교차검증 일치]** ERP 금액과 견적서 총액이 일치합니다. ({total_amt:,}원)")
+                    if ai_amt == 0:
+                        st.warning(f"⚠️ 금액 파싱 실패 (원본: {ai_amt_raw}) - 직접 확인하세요.")
+                    elif abs(ai_amt - total_amt) <= 10:
+                        if vat_auto_added and stated_tot_val > 0:
+                            st.success(
+                                f"⚖️ **[금액 교차검증 일치 · 부가세 별도 자동 환산]** "
+                                f"견적서 표기액({stated_tot_val:,}원, VAT 별도) + 부가세({added_vat_val:,}원) = ERP 총액({total_amt:,}원) 일치"
+                            )
+                        else:
+                            st.success(f"⚖️ **[금액 교차검증 일치]** ERP 금액과 견적서 총액이 일치합니다. ({total_amt:,}원)")
+                    elif vat_auto_added and stated_tot_val > 0 and abs(stated_tot_val - total_amt) <= 10:
+                        st.error(
+                            f"🚨 **[ERP 부가세 누락 의심]** 견적서는 **부가세 별도({stated_tot_val:,}원)**이며, "
+                            f"부가세 10%({added_vat_val:,}원)를 포함한 총 계약요청액은 **{ai_amt:,}원**입니다. "
+                            f"현재 ERP 요청액({total_amt:,}원)에 부가세가 누락되었는지 확인하세요!"
+                        )
                     else:
                         ai_items = ai.get('품목리스트', [])
                         calc_total = 0
@@ -3176,12 +3355,17 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
 
                         vat_inc_ai = round(ai_amt * 1.1)
                         vat_inc_calc = round(calc_total * 1.1)
-                        allow_vat_correction = ("부가세" in str(ai.values()).upper() or "VAT" in str(ai.values()).upper() or safe_int(ai.get('부가세', 0)) > 0)
+                        allow_vat_correction = (
+                            ai.get('부가세별도여부') == '별도'
+                            or "부가세" in str(ai.values()).upper()
+                            or "VAT" in str(ai.values()).upper()
+                            or safe_int(ai.get('부가세', 0)) > 0
+                        )
                         margin = 10 
                         
                         if abs(calc_total - total_amt) <= margin and calc_total > 0:
                             st.success(f"⚖️ **[금액 검증]** 품목 합산액이 일치합니다. ({total_amt:,}원) ➔ `[ITEM_SUM_MATCH]`")
-                        elif allow_vat_correction and abs(vat_inc_ai - total_amt) <= margin:
+                        elif allow_vat_correction and not vat_auto_added and abs(vat_inc_ai - total_amt) <= margin:
                             st.success(f"⚖️ **[금액 검증]** 총액+VAT(10%) 보정 시 일치합니다. ({total_amt:,}원) ➔ `[VAT_CORRECTED]`")
                         elif allow_vat_correction and abs(vat_inc_calc - total_amt) <= margin and calc_total > 0:
                             st.success(f"⚖️ **[금액 검증]** 합산액+VAT(10%) 보정 시 일치합니다. ({total_amt:,}원) ➔ `[VAT_CORRECTED_SUM]`")
@@ -3303,6 +3487,10 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         else:
             st.info("📄 첨부된 서류가 없어 AI 교차 검증(금액/품목 대조)은 생략하고 ERP 텍스트 분석 결과만 출력합니다.")
 
+        if not ai and split_reject_reason:
+            st.error("### 🚫 [반려 사유 자동 생성]")
+            st.code(f"아래 사유로 반려합니다.\n\n- {split_reject_reason}", language="text")
+
         st.divider()
         erp_bas_t = get_ui_text("ext_erp_basic_title", "📝 ERP 기본 정보")
         if is_live:
@@ -3355,34 +3543,39 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         else:
             st.warning("품목 내역이 없습니다.")
         
-        curr_ven = st.session_state.get("req_in_ven") or (ai.get('사업자등록증_상호명') or ai.get('업체명', '') if ai else '')
-        curr_biz = st.session_state.get("req_in_biz") or (ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '') if ai else '')
-        curr_p_no = base_data.get('p_no', '')
-        curr_req_no = base_data.get('req_no', '')
-
-        # 동일과제/동일업체 1개월 내 구매요청 이력 검사 및 UI 배너 렌더링
-        dup_warns, dup_total, dup_matches = check_split_procurement_risk(curr_p_no, curr_ven, curr_biz, curr_req_no, total_amt)
+        # 동일과제/동일업체 1개월 이내 전체 구매요구번호 합산 검증 UI 배너 렌더링
         if not GSHEETS_URL:
             st.warning("⚠️ `GSHEETS_URL` 미설정 상태라 로컬 캐시 기준으로만 동일과제·업체 누적 금액을 검증합니다.")
         elif st.session_state.get("_gsheets_last_error"):
             st.warning(f"⚠️ 구글 시트 DB 조회 실패로 입찰금액 초과(누적) 검증이 누락되었을 수 있습니다: {st.session_state['_gsheets_last_error']}")
         if dup_matches:
+            past_total_amt = split_res["past_total"]
+            req_rows_md = "\n".join(
+                [
+                    f"  - `{m['req_no']}` | 등록일 `{m['date']}` | {m.get('ven') or curr_ven} | **`{m['amt']:,}원`**"
+                    for m in dup_matches
+                ]
+            )
             with st.container(border=True):
-                if dup_total > 22000000:
+                if dup_total > SPLIT_PROCUREMENT_LIMIT_KRW:
+                    over_amt = dup_total - SPLIT_PROCUREMENT_LIMIT_KRW
                     st.error(
-                        f"🚨 **[주의] 동일과제·동일업체 1개월 내 누적 2,200만 원 초과 의심 건**\n\n"
+                        f"🚨 **[반려 대상] 동일과제·동일업체 1개월 이내 누적 2,200만 원 초과**\n\n"
                         f"- **과제번호**: `{curr_p_no}` / **업체명**: `{curr_ven}`\n"
-                        f"- **현재 요청액**: `{total_amt:,}원` + **과거 1개월 내 등록액**: `{sum(m['amt'] for m in dup_matches):,}원` = **총 `{dup_total:,}원`**\n"
-                        f"- **관련 과거 요구건**: " + ", ".join([f"`{m['req_no']}` ({m['date']}, {m['amt']:,}원)" for m in dup_matches]) + "\n\n"
-                        f"💡 DB 등록일 기준 1개월 이내 건이므로, **실제 구매계약일 기준으로 1개월 이내 2,200만 원 초과(입찰 대상) 여부**를 반드시 확인하세요."
+                        f"- **과거 1개월 이내 구매요청 내역 (총 {len(dup_matches)}건 / 소계 `{past_total_amt:,}원`)**:\n{req_rows_md}\n"
+                        f"- **현재 요청건**: `{curr_req_no}` | **`{total_amt:,}원`**\n"
+                        f"- **누적 합계액**: **`{dup_total:,}원`** (기준 22,000,000원 대비 **`+{over_amt:,}원` 초과**)\n\n"
+                        f"🚫 상단 **[반려 사유 자동 생성]**에 분할발주 불가 / 입찰 대상 반려 사유가 자동 반영되었습니다."
                     )
                 else:
+                    remain_amt = SPLIT_PROCUREMENT_LIMIT_KRW - dup_total
                     st.warning(
-                        f"💡 **[안내] 동일과제·동일업체 1개월 내 구매요청 이력 감지**\n\n"
+                        f"💡 **[안내] 동일과제·동일업체 1개월 이내 구매요청 이력 감지 (총 {len(dup_matches)}건)**\n\n"
                         f"- **과제번호**: `{curr_p_no}` / **업체명**: `{curr_ven}`\n"
-                        f"- **현재 요청액**: `{total_amt:,}원` + **과거 1개월 내 등록액**: `{sum(m['amt'] for m in dup_matches):,}원` = **총 `{dup_total:,}원`**\n"
-                        f"- **관련 과거 요구건**: " + ", ".join([f"`{m['req_no']}` ({m['date']}, {m['amt']:,}원)" for m in dup_matches]) + "\n\n"
-                        f"📌 결재의견 '2. 확인사항'에 사전 확인 문구가 자동으로 반영되었습니다."
+                        f"- **과거 1개월 이내 구매요청 내역 (총 {len(dup_matches)}건 / 소계 `{past_total_amt:,}원`)**:\n{req_rows_md}\n"
+                        f"- **현재 요청건**: `{curr_req_no}` | **`{total_amt:,}원`**\n"
+                        f"- **누적 합계액**: **`{dup_total:,}원`** (2,200만 원 기준까지 `{remain_amt:,}원` 여유)\n\n"
+                        f"📌 결재의견 '2. 확인사항'에 전체 구매요구번호와 누적 총액이 자동으로 반영되었습니다."
                     )
 
         ai_phone = ai.get('연락처', '') if ai else ''
@@ -3418,6 +3611,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 current_req_no=curr_req_no,
                 vendor_phone_override=eff_v_phn,
                 vendor_email_override=eff_v_eml,
+                split_warns=dup_warns,
             ),
             language="text",
         )
@@ -3431,16 +3625,21 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         with c_e1: t_dept = st.text_input("학과명", value=base_data['pi_dept'])
         with c_e2: t_name = st.text_input("성명", value=base_data['pi_name'])
 
-        def_ven = st.session_state.get("req_in_ven") or (ai.get('사업자등록증_상호명') or ai.get('업체명', '') if ai else '')
-        def_biz = st.session_state.get("req_in_biz") or (ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '') if ai else '')
-        def_rep = st.session_state.get("req_in_rep") or (ai.get('담당자') or ai.get('사업자등록증_대표자명') or ai.get('대표자명', '') if ai else '')
+        def_ven = ai.get('사업자등록증_상호명') or ai.get('업체명', '') if ai else ''
+        def_biz = ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '') if ai else ''
+        def_rep = ai.get('담당자') or ai.get('사업자등록증_대표자명') or ai.get('대표자명', '') if ai else ''
+        st.session_state.setdefault("req_in_ven", def_ven)
+        st.session_state.setdefault("req_in_biz", def_biz)
+        st.session_state.setdefault("req_in_rep", def_rep)
+        st.session_state.setdefault("req_in_phn", ai_phone)
+        st.session_state.setdefault("req_in_eml", ai_email)
 
         c_v1, c_v2, c_v3, c_v4, c_v5 = st.columns(5)
-        with c_v1: t_ven = st.text_input("업체명", value=def_ven, key="req_in_ven")
-        with c_v2: t_biz = st.text_input("사업자번호", value=def_biz, key="req_in_biz")
-        with c_v3: t_rep = st.text_input("업체담당자명", value=def_rep, key="req_in_rep")
-        with c_v4: t_phn = st.text_input("연락처", value=ai_phone, key="req_in_phn") 
-        with c_v5: t_eml = st.text_input("이메일", value=ai_email, key="req_in_eml")
+        with c_v1: t_ven = st.text_input("업체명", key="req_in_ven")
+        with c_v2: t_biz = st.text_input("사업자번호", key="req_in_biz")
+        with c_v3: t_rep = st.text_input("업체담당자명", key="req_in_rep")
+        with c_v4: t_phn = st.text_input("연락처", key="req_in_phn") 
+        with c_v5: t_eml = st.text_input("이메일", key="req_in_eml")
         
         st.caption("✨ **원클릭 복사 보드**")
         c_cp1, c_cp2, c_cp3 = st.columns([1, 1, 2])
@@ -3500,14 +3699,16 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
             st.text_input("📍 [위치: 계좌 정보 소제목]", value=bank_t, key="live_ext_bank_title")
         else:
             st.write(f"#### {bank_t}")
-        def_holder = st.session_state.get("req_acc_holder") or (ai.get('통장사본_예금주') or ai.get('예금주', '') if ai else '')
-        def_acc = st.session_state.get("req_acc_num") or (ai.get('통장사본_계좌번호') or ai.get('계좌번호', '') if ai else '')
+        def_holder = ai.get('통장사본_예금주') or ai.get('예금주', '') if ai else ''
+        def_acc = ai.get('통장사본_계좌번호') or ai.get('계좌번호', '') if ai else ''
+        st.session_state.setdefault("req_acc_holder", def_holder)
+        st.session_state.setdefault("req_acc_num", def_acc)
 
         c_b1, c_b2 = st.columns(2)
         with c_b1:
-            t_acc_holder = st.text_input("예금주 (수정 가능)", value=def_holder, key="req_acc_holder")
+            t_acc_holder = st.text_input("예금주 (수정 가능)", key="req_acc_holder")
         with c_b2:
-            t_acc_num = st.text_input("계좌번호 (수정 가능)", value=def_acc, key="req_acc_num")
+            t_acc_num = st.text_input("계좌번호 (수정 가능)", key="req_acc_num")
 
         st.divider()
         if st.button("💾 현재 분석 내역을 시스템(DB)에 저장하기", type="primary", width="stretch", key="btn_save_analysis_db"):
@@ -3539,6 +3740,7 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
     
     if 'con_input_count' not in st.session_state:
         st.session_state['con_input_count'] = 2
+    _con_v = st.session_state.setdefault('con_input_ver', 0)
 
     con_card_pat = get_ui_text("con_card_title", "📄 [계약 {no}] 데이터 입력")
     if is_live:
@@ -3552,10 +3754,10 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
             st.markdown(f"##### {disp_card_t}")
             c_txt1, c_txt2 = st.columns([3, 2])
             with c_txt1:
-                txt = st.text_area(f"{i+1}️⃣ rERP 구매계약 화면 본문 (필수)", height=100, key=f"raw_con_input_{i}", placeholder="rERP 구매계약 화면 전체 텍스트를 복사해 붙여넣으세요.\n(구매요구번호, 계약건명, 계약금액, 협력사, 납품장소 등 자동 추출)")
+                txt = st.text_area(f"{i+1}️⃣ rERP 구매계약 화면 본문 (필수)", height=100, key=f"raw_con_input_{_con_v}_{i}", placeholder="rERP 구매계약 화면 전체 텍스트를 복사해 붙여넣으세요.\n(구매요구번호, 계약건명, 계약금액, 협력사, 납품장소 등 자동 추출)")
                 raw_cons.append(txt)
             with c_txt2:
-                memo = st.text_area(f"📌 {i+1}번 실사용자/업체 메모 (선택)", height=100, key=f"raw_con_memo_{i}", placeholder="노션 비고란 또는 실사용자/업체 메모를 붙여넣으세요.\n예:\n실사용자 전창재 교수 / 010-9557-7681 cchun@sejong.ac.kr\n업체담당자 권명규 / 010-6633-4911 miri8337@naver.com")
+                memo = st.text_area(f"📌 {i+1}번 실사용자/업체 메모 (선택)", height=100, key=f"raw_con_memo_{_con_v}_{i}", placeholder="노션 비고란 또는 실사용자/업체 메모를 붙여넣으세요.\n예:\n실사용자 전창재 교수 / 010-9557-7681 cchun@sejong.ac.kr\n업체담당자 권명규 / 010-6633-4911 miri8337@naver.com")
                 raw_memos.append(memo)
     
     if st.button("➕ 입력창 1개 더 추가하기", type="secondary"):
@@ -3572,7 +3774,8 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
     with col_btn2: 
         if st.button("🔄 전체 초기화", width="stretch"): 
             st.session_state.pop('multi_con_data', None)
-            st.session_state['con_input_count'] = 2 
+            st.session_state['con_input_count'] = 2
+            st.session_state['con_input_ver'] = st.session_state.get('con_input_ver', 0) + 1
             for k in list(st.session_state.keys()):
                 if (k.startswith("raw_con_input_") or k.startswith("raw_con_memo_") or 
                     k.startswith("u_") or k.startswith("v_") or k.startswith("e_") or 
@@ -4119,7 +4322,7 @@ elif menu in [m_his, "🕒 분석내역 불러오기", "분석내역 불러오�
                     return str(v).strip()
 
                 for _, row in edited_df.iterrows():
-                    req_no = _clean_cell(row.get("구매요구번호", ""))
+                    req_no = _normalize_req_no(_clean_cell(row.get("구매요구번호", ""))) or _clean_cell(row.get("구매요구번호", ""))
                     if not req_no:
                         continue
                     orig = cache_map.get(req_no, {})
@@ -4136,6 +4339,12 @@ elif menu in [m_his, "🕒 분석내역 불러오기", "분석내역 불러오�
                         }
 
                     meta_ref = cache_db[req_no].setdefault("meta", {})
+                    if not meta_ref.get("요청분석일자"):
+                        fallback_dt = _parse_record_kst_date("", req_no=req_no)
+                        meta_ref["요청분석일자"] = (
+                            fallback_dt.strftime("%Y-%m-%d 00:00:00")
+                            if fallback_dt else now_kst().strftime("%Y-%m-%d %H:%M:%S")
+                        )
                     meta_ref["구매요구번호"] = req_no
                     meta_ref["과제번호"] = _clean_cell(row.get("과제번호", ""))
                     meta_ref["구매요청액"] = _clean_cell(row.get("구매요청액", ""))
@@ -4189,6 +4398,10 @@ elif menu in [m_his, "🕒 분석내역 불러오기", "분석내역 불러오�
                 raw_f = loaded_data.get("fin_input", "")
                 raw_i = loaded_data.get("itm_input", "")
                 
+                old_v = st.session_state.get("erp_input_ver", 0)
+                for wk in (f"erp_req_{old_v}", f"erp_fin_{old_v}", f"erp_itm_{old_v}"):
+                    st.session_state.pop(wk, None)
+                st.session_state["erp_input_ver"] = old_v + 1
                 st.session_state["p_req"] = raw_r
                 st.session_state["p_fin"] = raw_f
                 st.session_state["p_itm"] = raw_i

@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import json
+import queue
 import threading
 import unicodedata
 import winreg
@@ -30,13 +31,8 @@ import subprocess
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import customtkinter as ctk
-from PIL import Image, ImageOps, ImageDraw
+from PIL import Image, ImageOps, ImageDraw, ImageFont
 import pypdfium2 as pdfium
-
-try:
-    import windnd
-except ImportError:
-    windnd = None
 
 APP_TITLE = "구매부서 유틸리티"
 REG_SHELL_NAME = "PurchasingDeptUtility"
@@ -45,7 +41,87 @@ MENU_BG_LABEL = "[구매부서 유틸리티] 폴더 파일명 복구"
 
 # 지원 확장자 상수
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp', '.gif', '.tiff'}
-DOC_EXTS = {'.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.hwp', '.hwpx', '.txt', '.csv'}
+DOC_EXTS = {'.docx', '.doc', '.xlsx', '.xls', '.xlsm', '.pptx', '.ppt', '.hwp', '.hwpx', '.txt', '.csv'}
+
+
+def _install_win32_dropfiles(widget, on_drop_callback):
+    """64비트/32비트 Windows 안전 네이티브 드래그앤드롭 훅 (windnd 64비트 포인터 절삭/버퍼 오버플로우 방지)."""
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+
+    LONG_PTR = ctypes.c_ssize_t
+    WPARAM = ctypes.c_size_t
+    LPARAM = ctypes.c_ssize_t
+    LRESULT = ctypes.c_ssize_t
+    HWND = ctypes.c_void_p
+    UINT = ctypes.c_uint
+    HDROP = ctypes.c_void_p
+
+    is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+    GetWindowLongPtrW = user32.GetWindowLongPtrW if is_64bit else user32.GetWindowLongW
+    SetWindowLongPtrW = user32.SetWindowLongPtrW if is_64bit else user32.SetWindowLongW
+    CallWindowProcW = user32.CallWindowProcW
+
+    GetWindowLongPtrW.argtypes = [HWND, ctypes.c_int]
+    GetWindowLongPtrW.restype = LONG_PTR
+    SetWindowLongPtrW.argtypes = [HWND, ctypes.c_int, LONG_PTR]
+    SetWindowLongPtrW.restype = LONG_PTR
+    CallWindowProcW.argtypes = [LONG_PTR, HWND, UINT, WPARAM, LPARAM]
+    CallWindowProcW.restype = LRESULT
+
+    shell32.DragAcceptFiles.argtypes = [HWND, ctypes.c_bool]
+    shell32.DragAcceptFiles.restype = None
+    shell32.DragQueryFileW.argtypes = [HDROP, UINT, ctypes.c_wchar_p, UINT]
+    shell32.DragQueryFileW.restype = UINT
+    shell32.DragFinish.argtypes = [HDROP]
+    shell32.DragFinish.restype = None
+
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, UINT, WPARAM, LPARAM)
+    GWL_WNDPROC = -4
+    WM_DROPFILES = 0x0233
+
+    widget.update_idletasks()
+    hwnd = widget.winfo_id()
+
+    # UIPI 메시지 필터 허용 (권한 차이로 드래그앤드롭이 막히는 현상 예방)
+    try:
+        user32.ChangeWindowMessageFilterEx.argtypes = [HWND, UINT, ctypes.c_uint32, ctypes.c_void_p]
+        user32.ChangeWindowMessageFilterEx.restype = ctypes.c_bool
+        for msg_id in (WM_DROPFILES, 0x004A, 0x0049):
+            user32.ChangeWindowMessageFilterEx(hwnd, msg_id, 1, None)
+    except Exception:
+        pass
+
+    shell32.DragAcceptFiles(hwnd, True)
+    old_wndproc = GetWindowLongPtrW(hwnd, GWL_WNDPROC)
+
+    def _wndproc(h, msg, wp, lp):
+        if msg == WM_DROPFILES:
+            hdrop = HDROP(wp)
+            dropped = []
+            try:
+                count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                for idx in range(count):
+                    char_len = shell32.DragQueryFileW(hdrop, idx, None, 0)
+                    if char_len > 0:
+                        buf = ctypes.create_unicode_buffer(char_len + 1)
+                        shell32.DragQueryFileW(hdrop, idx, buf, char_len + 1)
+                        dropped.append(buf.value)
+            finally:
+                shell32.DragFinish(hdrop)
+            if dropped:
+                try:
+                    on_drop_callback(dropped)
+                except Exception:
+                    pass
+            return 0
+        return CallWindowProcW(old_wndproc, h, msg, wp, lp)
+
+    cb = WNDPROC(_wndproc)
+    cb_ptr = ctypes.cast(cb, ctypes.c_void_p).value
+    SetWindowLongPtrW(hwnd, GWL_WNDPROC, cb_ptr)
+    # 가비지 컬렉션 방지용 참조 반환
+    return cb, old_wndproc
 
 # 한글 음절 조합 상수
 CHOS = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']
@@ -253,16 +329,16 @@ def convert_images_to_pdf(image_paths: list[str], output_pdf: str = None, merge_
         return False, [], "변환할 수 있는 사진 파일(JPG, PNG 등)이 없습니다."
 
     created_pdfs = []
+    pil_images = []
     try:
         if merge_into_single:
-            pil_images = []
             for path in valid_paths:
-                img = Image.open(path)
-                img = ImageOps.exif_transpose(img)
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                elif img.mode != "RGB":
-                    img = img.convert("RGB")
+                with Image.open(path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    else:
+                        img = img.copy()
                 pil_images.append(img)
 
             if not output_pdf:
@@ -286,54 +362,103 @@ def convert_images_to_pdf(image_paths: list[str], output_pdf: str = None, merge_
             return True, created_pdfs, f"총 {len(valid_paths)}장의 사진을 1개의 PDF로 묶었습니다."
         else:
             for path in valid_paths:
-                img = Image.open(path)
-                img = ImageOps.exif_transpose(img)
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                elif img.mode != "RGB":
-                    img = img.convert("RGB")
-
-                p_dir = os.path.dirname(path)
-                stem = os.path.splitext(os.path.basename(path))[0]
-                stem = repair_name(stem)
-                out_p = get_unique_filename(os.path.join(p_dir, f"{stem}.pdf"))
-                img.save(out_p, "PDF", resolution=100.0)
-                created_pdfs.append(out_p)
+                with Image.open(path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    p_dir = os.path.dirname(path)
+                    stem = os.path.splitext(os.path.basename(path))[0]
+                    stem = repair_name(stem)
+                    out_p = get_unique_filename(os.path.join(p_dir, f"{stem}.pdf"))
+                    img.save(out_p, "PDF", resolution=100.0)
+                    created_pdfs.append(out_p)
 
             return True, created_pdfs, f"총 {len(created_pdfs)}개의 사진을 각각 PDF로 개별 변환했습니다."
     except Exception as e:
         return False, created_pdfs, f"사진 변환 중 오류: {e}"
+    finally:
+        for im in pil_images:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
+def _load_korean_pil_font(font_size: int = 22):
+    """Windows 한글 TTF/TTC 폰트(맑은 고딕 우선)를 로드합니다."""
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    candidates = [
+        os.path.join(win_fonts, "malgun.ttf"),
+        os.path.join(win_fonts, "malgunbd.ttf"),
+        os.path.join(win_fonts, "gulim.ttc"),
+        os.path.join(win_fonts, "batang.ttc"),
+    ]
+    for fp in candidates:
+        if os.path.exists(fp):
+            try:
+                return ImageFont.truetype(fp, font_size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _read_text_with_korean_fallback(abs_in: str) -> list[str]:
+    """UTF-8(BOM 포함) -> CP949/EUC-KR 순으로 안전하게 한글 텍스트를 읽습니다."""
+    raw = b""
+    with open(abs_in, "rb") as fb:
+        raw = fb.read()
+    for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
+        try:
+            return raw.decode(enc).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace").splitlines()
 
 
 def _convert_text_to_pdf(abs_in: str, abs_out: str, ext: str) -> tuple[bool, str, str]:
+    pages_img = []
     try:
-        with open(abs_in, 'r', encoding='utf-8', errors='ignore') as f:
-            lines = f.readlines()
+        raw_lines = _read_text_with_korean_fallback(abs_in)
         page_w, page_h = 1240, 1754
         margin = 60
-        line_height = 28
+        max_text_w = page_w - margin * 2
+        font = _load_korean_pil_font(22)
+        line_height = 32
         max_lines_per_page = (page_h - margin * 2) // line_height
 
-        pages_img = []
-        curr_lines = []
-        for line in lines:
-            curr_lines.append(line.rstrip('\r\n'))
-            if len(curr_lines) >= max_lines_per_page:
-                img = Image.new("RGB", (page_w, page_h), color="white")
-                draw = ImageDraw.Draw(img)
-                y = margin
-                for l in curr_lines:
-                    draw.text((margin, y), l, fill="black")
-                    y += line_height
-                pages_img.append(img)
-                curr_lines = []
+        # 긴 줄 자동 줄바꿈
+        wrapped_lines = []
+        measure_img = Image.new("RGB", (10, 10), color="white")
+        measure_draw = ImageDraw.Draw(measure_img)
+        try:
+            for raw_l in raw_lines:
+                line = raw_l.expandtabs(4)
+                if not line:
+                    wrapped_lines.append("")
+                    continue
+                buf = ""
+                for ch in line:
+                    cand = buf + ch
+                    if measure_draw.textlength(cand, font=font) > max_text_w and buf:
+                        wrapped_lines.append(buf)
+                        buf = ch
+                    else:
+                        buf = cand
+                if buf:
+                    wrapped_lines.append(buf)
+        finally:
+            measure_img.close()
 
-        if curr_lines or not pages_img:
+        if not wrapped_lines:
+            wrapped_lines = [""]
+
+        for start in range(0, len(wrapped_lines), max_lines_per_page):
+            chunk = wrapped_lines[start:start + max_lines_per_page]
             img = Image.new("RGB", (page_w, page_h), color="white")
             draw = ImageDraw.Draw(img)
             y = margin
-            for l in curr_lines:
-                draw.text((margin, y), l, fill="black")
+            for l_txt in chunk:
+                draw.text((margin, y), l_txt, fill="black", font=font)
                 y += line_height
             pages_img.append(img)
 
@@ -347,13 +472,20 @@ def _convert_text_to_pdf(abs_in: str, abs_out: str, ext: str) -> tuple[bool, str
         return True, abs_out, f"텍스트 문서 변환 완료 ({ext.upper()} -> PDF)"
     except Exception as e:
         return False, "", f"텍스트 변환 실패: {e}"
+    finally:
+        for im in pages_img:
+            try:
+                im.close()
+            except Exception:
+                pass
 
 
 def _build_com_batch_ps(app_kind: str, job_json_path: str, excel_fit_mode: str = "width") -> str:
     safe_job_json = job_json_path.replace("'", "''")
     header = f'''[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$jobs = @([System.IO.File]::ReadAllText('{safe_job_json}', [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+$parsedJobs = [System.IO.File]::ReadAllText('{safe_job_json}', [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+$jobs = if ($parsedJobs -is [System.Array]) {{ $parsedJobs }} else {{ @($parsedJobs) }}
 '''
 
     if app_kind == "word":
@@ -397,38 +529,191 @@ try {
 '''
 
     if app_kind == "excel":
+        # 인쇄 영역(PrintArea)이 견적서의 우측(금액·비고·단가표 등)이나 하단(납기·결제·비고 등)을 잘라낸 경우
+        # 시트 전체(상·하·좌·우 4방향)의 숨김이 아닌 실제 데이터·병합셀·도형을 빠짐없이 포함하도록 자동 확장
+        expand_print_area_ps = """
+                    $pa = ""
+                    try { $pa = [string]$ws.PageSetup.PrintArea } catch {}
+                    if (-not [string]::IsNullOrWhiteSpace($pa) -and ($pa -notlike '*,*')) {
+                        try {
+                            $paRange = $ws.Range($pa)
+                            $paFirstRow = [int]$paRange.Row
+                            $paLastRow = [int]($paRange.Row + $paRange.Rows.Count - 1)
+                            $paFirstCol = [int]$paRange.Column
+                            $paLastCol = [int]($paRange.Column + $paRange.Columns.Count - 1)
+
+                            $usedRange = $ws.UsedRange
+                            $uFirstRow = [int]$usedRange.Row
+                            $uFirstCol = [int]$usedRange.Column
+                            $uLastRow = [int]($uFirstRow + $usedRange.Rows.Count - 1)
+                            $uLastCol = [int]($uFirstCol + $usedRange.Columns.Count - 1)
+
+                            $newFirstRow = $paFirstRow
+                            $newLastRow = $paLastRow
+                            $newFirstCol = $paFirstCol
+                            $newLastCol = $paLastCol
+
+                            if ($uFirstRow -lt $paFirstRow -or $uLastRow -gt $paLastRow -or $uFirstCol -lt $paFirstCol -or $uLastCol -gt $paLastCol) {
+                                $vals = $usedRange.Value2
+                                $hiddenRowCache = @{}
+                                $hiddenColCache = @{}
+                                if ($vals -is [System.Array] -and $vals.Rank -eq 2) {
+                                    $rLo = $vals.GetLowerBound(0)
+                                    $rHi = $vals.GetUpperBound(0)
+                                    $cLo = $vals.GetLowerBound(1)
+                                    $cHi = $vals.GetUpperBound(1)
+                                    for ($ri = $rLo; $ri -le $rHi; $ri++) {
+                                        $absRow = $uFirstRow + ($ri - $rLo)
+                                        for ($ci = $cLo; $ci -le $cHi; $ci++) {
+                                            $absCol = $uFirstCol + ($ci - $cLo)
+                                            if ($absRow -ge $newFirstRow -and $absRow -le $newLastRow -and $absCol -ge $newFirstCol -and $absCol -le $newLastCol) {
+                                                continue
+                                            }
+                                            $v = $vals.GetValue($ri, $ci)
+                                            if ($v -ne $null -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
+                                                if (-not $hiddenRowCache.ContainsKey($absRow)) {
+                                                    $hR = $false
+                                                    try { $hR = [bool]$ws.Rows.Item($absRow).Hidden } catch {}
+                                                    $hiddenRowCache[$absRow] = $hR
+                                                }
+                                                if ($hiddenRowCache[$absRow]) { continue }
+                                                if (-not $hiddenColCache.ContainsKey($absCol)) {
+                                                    $hC = $false
+                                                    try { $hC = [bool]$ws.Columns.Item($absCol).Hidden } catch {}
+                                                    $hiddenColCache[$absCol] = $hC
+                                                }
+                                                if ($hiddenColCache[$absCol]) { continue }
+                                                $cMinR = $absRow; $cMaxR = $absRow; $cMinC = $absCol; $cMaxC = $absCol
+                                                try {
+                                                    $cObj = $ws.Cells.Item($absRow, $absCol)
+                                                    if ($cObj.MergeCells) {
+                                                        $ma = $cObj.MergeArea
+                                                        $cMinR = [int]$ma.Row
+                                                        $cMaxR = [int]($ma.Row + $ma.Rows.Count - 1)
+                                                        $cMinC = [int]$ma.Column
+                                                        $cMaxC = [int]($ma.Column + $ma.Columns.Count - 1)
+                                                    }
+                                                } catch {}
+                                                if ($cMinR -lt $newFirstRow) { $newFirstRow = $cMinR }
+                                                if ($cMaxR -gt $newLastRow) { $newLastRow = $cMaxR }
+                                                if ($cMinC -lt $newFirstCol) { $newFirstCol = $cMinC }
+                                                if ($cMaxC -gt $newLastCol) { $newLastCol = $cMaxC }
+                                            }
+                                        }
+                                    }
+                                } elseif ($vals -ne $null -and -not [string]::IsNullOrWhiteSpace([string]$vals)) {
+                                    if ($uFirstRow -lt $newFirstRow) { $newFirstRow = $uFirstRow }
+                                    if ($uFirstRow -gt $newLastRow) { $newLastRow = $uFirstRow }
+                                    if ($uFirstCol -lt $newFirstCol) { $newFirstCol = $uFirstCol }
+                                    if ($uFirstCol -gt $newLastCol) { $newLastCol = $uFirstCol }
+                                }
+                            }
+
+                            try {
+                                foreach ($sh in $ws.Shapes) {
+                                    try {
+                                        if ($sh.Visible -eq 0) { continue }
+                                        $shTopR = [int]$sh.TopLeftCell.Row
+                                        $shBotR = [int]$sh.BottomRightCell.Row
+                                        $shLeftC = [int]$sh.TopLeftCell.Column
+                                        $shRightC = [int]$sh.BottomRightCell.Column
+                                        if ($shTopR -lt $newFirstRow) { $newFirstRow = $shTopR }
+                                        if ($shBotR -gt $newLastRow -and $shBotR -le ($newLastRow + 25)) { $newLastRow = $shBotR }
+                                        if ($shLeftC -lt $newFirstCol) { $newFirstCol = $shLeftC }
+                                        if ($shRightC -gt $newLastCol -and $shRightC -le ($newLastCol + 15)) { $newLastCol = $shRightC }
+                                    } catch {}
+                                }
+                            } catch {}
+
+                            if ($newFirstRow -lt $paFirstRow -or $newLastRow -gt $paLastRow -or $newFirstCol -lt $paFirstCol -or $newLastCol -gt $paLastCol) {
+                                $newPa = $ws.Range($ws.Cells.Item($newFirstRow, $newFirstCol), $ws.Cells.Item($newLastRow, $newLastCol)).Address($true, $true)
+                                $ws.PageSetup.PrintArea = $newPa
+                                [Console]::Out.WriteLine("INFO|인쇄영역 누락 자동 확장: '$($ws.Name)' ($pa -> $newPa)")
+                                [Console]::Out.Flush()
+                            }
+                        } catch {}
+                    }
+"""
         fit_ps = ""
         if excel_fit_mode == "width":
-            fit_ps = """
-            foreach ($ws in $wb.Worksheets) {
-                try {
+            fit_ps = f"""
+            try {{ $excel.PrintCommunication = $false }} catch {{}}
+            $widthCandidates = @()
+            foreach ($ws in $wb.Worksheets) {{
+                try {{
+                    if ($ws.Visible -ne -1) {{ continue }}
+{expand_print_area_ps}
                     $ws.PageSetup.Zoom = $false
                     $ws.PageSetup.FitToPagesWide = 1
                     $ws.PageSetup.FitToPagesTall = $false
-                } catch {}
-            }
+                    $widthCandidates += $ws
+                }} catch {{}}
+            }}
+            try {{ $excel.PrintCommunication = $true }} catch {{}}
+            foreach ($ws in $widthCandidates) {{
+                try {{
+                    if ($ws.HPageBreaks.Count -eq 1) {{
+                        $effFirstRow = 1
+                        $effLastRow = 0
+                        $curPa = ""
+                        try {{ $curPa = [string]$ws.PageSetup.PrintArea }} catch {{}}
+                        if (-not [string]::IsNullOrWhiteSpace($curPa) -and ($curPa -notlike '*,*')) {{
+                            $rObj = $ws.Range($curPa)
+                            $effFirstRow = [int]$rObj.Row
+                            $effLastRow = [int]($rObj.Row + $rObj.Rows.Count - 1)
+                        }} else {{
+                            $uObj = $ws.UsedRange
+                            $effFirstRow = [int]$uObj.Row
+                            $effLastRow = [int]($uObj.Row + $uObj.Rows.Count - 1)
+                        }}
+                        $brkRow = [int]$ws.HPageBreaks.Item(1).Location.Row
+                        $totalRows = [Math]::Max(1, $effLastRow - $effFirstRow + 1)
+                        $tailRows = $effLastRow - $brkRow + 1
+                        if ($tailRows -gt 0 -and ($tailRows -le 10 -or ($tailRows / [double]$totalRows) -le 0.25)) {{
+                            $ws.PageSetup.FitToPagesTall = 1
+                            [Console]::Out.WriteLine("INFO|하단 자투리($($tailRows)행) 1페이지 자동 맞춤: '$($ws.Name)'")
+                            [Console]::Out.Flush()
+                        }}
+                    }}
+                }} catch {{}}
+            }}
 """
         elif excel_fit_mode == "sheet":
-            fit_ps = """
-            foreach ($ws in $wb.Worksheets) {
-                try {
+            fit_ps = f"""
+            try {{ $excel.PrintCommunication = $false }} catch {{}}
+            foreach ($ws in $wb.Worksheets) {{
+                try {{
+                    if ($ws.Visible -ne -1) {{ continue }}
+{expand_print_area_ps}
                     $ws.PageSetup.Zoom = $false
                     $ws.PageSetup.FitToPagesWide = 1
                     $ws.PageSetup.FitToPagesTall = 1
-                } catch {}
-            }
+                }} catch {{}}
+            }}
+            try {{ $excel.PrintCommunication = $true }} catch {{}}
 """
         return header + f'''$excel = $null
+$spawnedPids = @()
 try {{
+    $beforePids = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $excel = New-Object -ComObject Excel.Application
+    $afterPids = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    $spawnedPids = @($afterPids | Where-Object {{ $beforePids -notcontains $_ }})
+    foreach ($sp in $spawnedPids) {{
+        [Console]::Out.WriteLine("SPAWNED_PID|$sp")
+        [Console]::Out.Flush()
+    }}
     $excel.Visible = $false
     $excel.DisplayAlerts = $false
     $excel.AskToUpdateLinks = $false
     $excel.AlertBeforeOverwriting = $false
+    try {{ $excel.EnableEvents = $false }} catch {{}}
+    try {{ $excel.ScreenUpdating = $false }} catch {{}}
+    try {{ $excel.AutomationSecurity = 3 }} catch {{}}
     foreach ($job in $jobs) {{
         $wb = $null
         try {{
-            $wb = $excel.Workbooks.Open($job.in, 0, $true)
+            $wb = $excel.Workbooks.Open($job.in, 0, $true, [Type]::Missing, "", "", $true)
 {fit_ps}
             $wb.ExportAsFixedFormat(0, $job.out)
             if (Test-Path -LiteralPath $job.out) {{
@@ -457,6 +742,15 @@ try {{
     }}
     [System.GC]::Collect()
     [System.GC]::WaitForPendingFinalizers()
+    if ($spawnedPids.Count -gt 0) {{
+        Start-Sleep -Milliseconds 300
+        foreach ($sp in $spawnedPids) {{
+            try {{
+                $pObj = Get-Process -Id $sp -ErrorAction SilentlyContinue
+                if ($pObj -ne $null) {{ Stop-Process -Id $sp -Force -ErrorAction SilentlyContinue }}
+            }} catch {{}}
+        }}
+    }}
 }}
 '''
 
@@ -643,6 +937,18 @@ def _run_com_batch_group(
             bufsize=1
         )
 
+        stderr_chunks = []
+
+        def _drain_stderr():
+            try:
+                if proc.stderr:
+                    stderr_chunks.append(proc.stderr.read())
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
         timeout_sec = 90 + 30 * len(group_jobs)
 
         def _on_timeout():
@@ -699,10 +1005,13 @@ def _run_com_batch_group(
                         results[idx] = (False, "", msg)
                         if on_progress:
                             on_progress("item_err", (job_by_idx[idx]["in"], msg))
+                    elif len(parts) == 3 and not fatal_err[0]:
+                        fatal_err[0] = parts[2].strip()
                 elif line.startswith("FATAL|"):
                     fatal_err[0] = line.split("|", 1)[1].strip()
 
-        stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
+        stderr_thread.join(timeout=3)
+        stderr_txt = "".join(stderr_chunks).strip()
         proc.wait(timeout=5)
 
         fallback_err = ""
@@ -756,7 +1065,7 @@ def convert_docs_batch_to_pdf(
     ext_to_kind = {
         '.hwp': 'hwp', '.hwpx': 'hwp',
         '.docx': 'word', '.doc': 'word',
-        '.xlsx': 'excel', '.xls': 'excel',
+        '.xlsx': 'excel', '.xls': 'excel', '.xlsm': 'excel',
         '.pptx': 'ppt', '.ppt': 'ppt',
         '.txt': 'text', '.csv': 'text',
     }
@@ -838,14 +1147,17 @@ def merge_pdfs(pdf_paths: list[str], output_pdf: str = None, sort_by_name: bool 
     if sort_by_name:
         valid_pdfs.sort(key=lambda x: os.path.basename(x).lower())
 
+    dest_doc = None
     try:
         dest_doc = pdfium.PdfDocument.new()
         total_pages = 0
         for p in valid_pdfs:
             src_doc = pdfium.PdfDocument(p)
-            total_pages += len(src_doc)
-            dest_doc.import_pages(src_doc)
-            src_doc.close()
+            try:
+                total_pages += len(src_doc)
+                dest_doc.import_pages(src_doc)
+            finally:
+                src_doc.close()
 
         if not output_pdf:
             p_dir = os.path.dirname(valid_pdfs[0])
@@ -855,10 +1167,15 @@ def merge_pdfs(pdf_paths: list[str], output_pdf: str = None, sort_by_name: bool 
             output_pdf = get_unique_filename(target)
 
         dest_doc.save(output_pdf)
-        dest_doc.close()
         return True, output_pdf, f"총 {len(valid_pdfs)}개 PDF(전체 {total_pages}페이지)를 성공적으로 하나로 합쳤습니다."
     except Exception as e:
         return False, "", f"PDF 병합 중 오류: {e}"
+    finally:
+        if dest_doc is not None:
+            try:
+                dest_doc.close()
+            except Exception:
+                pass
 
 
 def parse_page_ranges(range_str: str, max_pages: int) -> list[int]:
@@ -890,6 +1207,7 @@ def split_or_extract_pdf(pdf_path: str, range_str: str = "") -> tuple[bool, list
         return False, [], "유효한 PDF 파일이 아닙니다."
 
     created = []
+    src_doc = None
     try:
         src_doc = pdfium.PdfDocument(pdf_path)
         total_pages = len(src_doc)
@@ -900,31 +1218,40 @@ def split_or_extract_pdf(pdf_path: str, range_str: str = "") -> tuple[bool, list
         indices = parse_page_ranges(range_str, total_pages)
         if indices:
             dest_doc = pdfium.PdfDocument.new()
-            dest_doc.import_pages(src_doc, indices)
-            out_p = get_unique_filename(os.path.join(p_dir, f"{stem}_추출({len(indices)}p).pdf"))
-            dest_doc.save(out_p)
-            dest_doc.close()
+            try:
+                dest_doc.import_pages(src_doc, indices)
+                out_p = get_unique_filename(os.path.join(p_dir, f"{stem}_추출({len(indices)}p).pdf"))
+                dest_doc.save(out_p)
+            finally:
+                dest_doc.close()
             created.append(out_p)
-            src_doc.close()
             return True, created, f"전체 {total_pages}페이지 중 {len(indices)}개 페이지 추출 완료!"
         else:
             for idx in range(total_pages):
                 dest_doc = pdfium.PdfDocument.new()
-                dest_doc.import_pages(src_doc, [idx])
-                out_p = get_unique_filename(os.path.join(p_dir, f"{stem}_p{idx+1:03d}.pdf"))
-                dest_doc.save(out_p)
-                dest_doc.close()
+                try:
+                    dest_doc.import_pages(src_doc, [idx])
+                    out_p = get_unique_filename(os.path.join(p_dir, f"{stem}_p{idx+1:03d}.pdf"))
+                    dest_doc.save(out_p)
+                finally:
+                    dest_doc.close()
                 created.append(out_p)
-            src_doc.close()
             return True, created, f"전체 {total_pages}페이지를 1장씩 낱개 PDF로 분할 완료!"
     except Exception as e:
         return False, created, f"분할/추출 중 오류: {e}"
+    finally:
+        if src_doc is not None:
+            try:
+                src_doc.close()
+            except Exception:
+                pass
 
 
 def rotate_pdf(pdf_path: str, angle: int = 90) -> tuple[bool, str, str]:
     if not os.path.isfile(pdf_path) or not pdf_path.lower().endswith('.pdf'):
         return False, "", "유효한 PDF 파일이 아닙니다."
 
+    doc = None
     try:
         doc = pdfium.PdfDocument(pdf_path)
         total_pages = len(doc)
@@ -937,30 +1264,48 @@ def rotate_pdf(pdf_path: str, angle: int = 90) -> tuple[bool, str, str]:
         stem = repair_name(stem)
         out_p = get_unique_filename(os.path.join(p_dir, f"{stem}_회전({angle}도).pdf"))
         doc.save(out_p)
-        doc.close()
         return True, out_p, f"총 {total_pages}페이지를 {angle}도 똑바로 회전 완료!"
     except Exception as e:
         return False, "", f"PDF 회전 중 오류: {e}"
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
 
 
 def _save_pdf_as_images(doc: pdfium.PdfDocument, out_path: str, dpi: int = 150, quality: int = 75) -> None:
     """PDF 각 페이지를 지정 해상도의 RGB 이미지로 렌더링해 새 PDF 파일로 저장합니다."""
     pil_pages = []
     scale = dpi / 72.0
-    for page in doc:
-        img = page.render(scale=scale).to_pil()
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
-        pil_pages.append(img)
+    try:
+        for page in doc:
+            bmp = page.render(scale=scale)
+            img = bmp.to_pil()
+            if img.mode != 'RGB':
+                rgb_img = img.convert('RGB')
+                img.close()
+                img = rgb_img
+            pil_pages.append(img)
 
-    pil_pages[0].save(
-        out_path,
-        "PDF",
-        resolution=float(dpi),
-        quality=quality,
-        save_all=True,
-        append_images=pil_pages[1:]
-    )
+        if not pil_pages:
+            raise ValueError("렌더링할 PDF 페이지가 없습니다.")
+
+        pil_pages[0].save(
+            out_path,
+            "PDF",
+            resolution=float(dpi),
+            quality=quality,
+            save_all=True,
+            append_images=pil_pages[1:]
+        )
+    finally:
+        for im in pil_pages:
+            try:
+                im.close()
+            except Exception:
+                pass
 
 
 def _format_file_size(size_bytes: int) -> str:
@@ -1311,6 +1656,8 @@ def launch_main_gui():
 
             self.current_mode = "conv"
             self._is_busy = False
+            self._ui_queue = queue.Queue()
+            self._drop_hook_ref = None
 
             # 작업 옵션 변수
             self.img_merge_var = ctk.BooleanVar(value=False)
@@ -1329,14 +1676,62 @@ def launch_main_gui():
             self._build_sidebar()
             self._build_content_area()
 
-            # 창 전체 드래그 앤 드롭 연결
-            if windnd:
-                try:
-                    windnd.hook_dropfiles(self, func=self._on_drop_files, force_unicode=True)
-                except Exception as e:
-                    self.log(f"⚠️ 드래그 앤 드롭 오류: {e}")
+            # 창 전체 네이티브 64비트 안전 드래그 앤 드롭 연결 (큐 경유)
+            try:
+                self._drop_hook_ref = _install_win32_dropfiles(
+                    self,
+                    lambda items: self._ui_queue.put(("drop", items))
+                )
+            except Exception as e:
+                self.log(f"⚠️ 드래그 앤 드롭 오류: {e}")
 
+            self.after(50, self._poll_ui_queue)
             self.log("구매부서 유틸리티 준비 완료")
+
+        def _poll_ui_queue(self):
+            """메인 Tkinter 스레드에서만 UI/로그/알림창을 안전하게 갱신 (Tcl 스레드 충돌 방지)."""
+            try:
+                while True:
+                    ev = self._ui_queue.get_nowait()
+                    kind = ev[0]
+                    if kind == "log":
+                        self.log(ev[1])
+                    elif kind == "drop":
+                        self._on_drop_files(ev[1])
+                    elif kind == "conv_done":
+                        img_ok_cnt, doc_ok_cnt, doc_fail_cnt = ev[1], ev[2], ev[3]
+                        self._set_busy(False)
+                        if img_ok_cnt > 0 or doc_ok_cnt > 0:
+                            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                            msg_done = "PDF 변환이 완료되었습니다."
+                            if doc_fail_cnt > 0:
+                                msg_done += f"\n(실패 {doc_fail_cnt}건은 하단 처리 내역을 확인하세요.)"
+                            messagebox.showinfo("완료", msg_done)
+                        else:
+                            winsound.MessageBeep(winsound.MB_ICONHAND)
+                            messagebox.showwarning("변환 실패", "변환된 PDF가 없습니다.\n하단 처리 내역을 확인하세요.")
+                    elif kind == "conv_err":
+                        err_text = ev[1]
+                        self._set_busy(False)
+                        self.log(f"❌ 변환 작업 중 예외 발생: {err_text}")
+                        messagebox.showerror("오류", f"변환 중 오류가 발생했습니다:\n{err_text}")
+                    elif kind == "job_done":
+                        level, title, msg = ev[1], ev[2], ev[3]
+                        self._set_busy(False)
+                        if level == "info":
+                            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                            messagebox.showinfo(title, msg)
+                        elif level == "warn":
+                            winsound.MessageBeep(winsound.MB_ICONHAND)
+                            messagebox.showwarning(title, msg)
+                        else:
+                            winsound.MessageBeep(winsound.MB_ICONHAND)
+                            messagebox.showerror(title, msg)
+            except queue.Empty:
+                pass
+            finally:
+                if self.winfo_exists():
+                    self.after(50, self._poll_ui_queue)
 
         def _build_sidebar(self):
             self.sidebar = ctk.CTkFrame(
@@ -1872,7 +2267,7 @@ def launch_main_gui():
                 files = filedialog.askopenfilenames(title="파일 선택", filetypes=flt)
                 if files: self.handle_fixer_items(files, "파일 선택")
             elif mode == "conv":
-                flt = [("사진 및 문서", "*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.docx;*.xlsx;*.pptx;*.hwp;*.hwpx;*.txt;*.csv"), ("모든 파일", "*.*")]
+                flt = [("사진 및 문서", "*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.docx;*.doc;*.xlsx;*.xls;*.xlsm;*.pptx;*.ppt;*.hwp;*.hwpx;*.txt;*.csv"), ("모든 파일", "*.*")]
                 files = filedialog.askopenfilenames(title="파일 선택", filetypes=flt)
                 if files: self.handle_pdf_items(files)
             else:
@@ -1954,24 +2349,24 @@ def launch_main_gui():
                             ok, out_pdfs, msg = convert_images_to_pdf(img_files, merge_into_single=merge_flag)
                             if ok:
                                 img_ok_cnt = len(out_pdfs)
-                                self.after(0, lambda m=msg: self.log(f"📷 {m}"))
+                                self._ui_queue.put(("log", f"📷 {msg}"))
                                 for op in out_pdfs:
-                                    self.after(0, lambda p=op: self.log(f"   -> {os.path.basename(p)}"))
+                                    self._ui_queue.put(("log", f"   -> {os.path.basename(op)}"))
                             else:
-                                self.after(0, lambda m=msg: self.log(f"❌ {m}"))
+                                self._ui_queue.put(("log", f"❌ {msg}"))
 
                         if doc_files:
-                            self.after(0, lambda n=len(doc_files): self.log(f"📄 문서 {n}개 일괄 변환 시작..."))
+                            self._ui_queue.put(("log", f"📄 문서 {len(doc_files)}개 일괄 변환 시작..."))
 
                             def _on_prog(ev, payload):
                                 if ev == "info":
-                                    self.after(0, lambda m=payload: self.log(f"💡 {m}"))
+                                    self._ui_queue.put(("log", f"💡 {payload}"))
                                 elif ev == "item_ok":
                                     in_p, out_p, _ = payload
-                                    self.after(0, lambda i=in_p, o=out_p: self.log(f"   • {os.path.basename(i)} -> {os.path.basename(o)}"))
+                                    self._ui_queue.put(("log", f"   • {os.path.basename(in_p)} -> {os.path.basename(out_p)}"))
                                 elif ev == "item_err":
                                     in_p, err_m = payload
-                                    self.after(0, lambda i=in_p, m=err_m: self.log(f"   ❌ {os.path.basename(i)}: {m}"))
+                                    self._ui_queue.put(("log", f"   ❌ {os.path.basename(in_p)}: {err_m}"))
 
                             batch_res = convert_docs_batch_to_pdf(
                                 doc_files,
@@ -1980,27 +2375,11 @@ def launch_main_gui():
                             )
                             doc_ok_cnt = sum(1 for _, ok_flag, _, _ in batch_res if ok_flag)
                             doc_fail_cnt = len(batch_res) - doc_ok_cnt
-                            self.after(0, lambda tot=len(doc_files), sc=doc_ok_cnt: self.log(f"📄 문서 변환 완료: {tot}개 중 {sc}개 성공"))
+                            self._ui_queue.put(("log", f"📄 문서 변환 완료: {len(doc_files)}개 중 {doc_ok_cnt}개 성공"))
 
-                        def _finish_ui():
-                            self._set_busy(False)
-                            if img_ok_cnt > 0 or doc_ok_cnt > 0:
-                                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                                msg_done = "PDF 변환이 완료되었습니다."
-                                if doc_fail_cnt > 0:
-                                    msg_done += f"\n(실패 {doc_fail_cnt}건은 하단 처리 내역을 확인하세요.)"
-                                messagebox.showinfo("완료", msg_done)
-                            else:
-                                winsound.MessageBeep(winsound.MB_ICONHAND)
-                                messagebox.showwarning("변환 실패", "변환된 PDF가 없습니다.\n하단 처리 내역을 확인하세요.")
-
-                        self.after(0, _finish_ui)
+                        self._ui_queue.put(("conv_done", img_ok_cnt, doc_ok_cnt, doc_fail_cnt))
                     except Exception as ex:
-                        self.after(0, lambda e=ex: (
-                            self._set_busy(False),
-                            self.log(f"❌ 변환 작업 중 예외 발생: {e}"),
-                            messagebox.showerror("오류", f"변환 중 오류가 발생했습니다:\n{e}")
-                        ))
+                        self._ui_queue.put(("conv_err", str(ex)))
 
                 threading.Thread(target=_worker, daemon=True).start()
 
@@ -2012,15 +2391,24 @@ def launch_main_gui():
                     return
 
                 sort_flag = self.pdf_sort_var.get()
-                ok, out_pdf, msg = merge_pdfs(pdf_files, sort_by_name=sort_flag)
-                if ok:
-                    self.log(f"📑 {msg}")
-                    self.log(f"   -> {os.path.basename(out_pdf)}")
-                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                    messagebox.showinfo("완료", f"PDF {len(pdf_files)}개가 병합되었습니다.\n저장: {os.path.basename(out_pdf)}")
-                else:
-                    self.log(f"❌ {msg}")
-                    messagebox.showerror("오류", msg)
+                self._set_busy(True, "병합 중...")
+
+                def _merge_worker():
+                    try:
+                        self._ui_queue.put(("log", f"📑 PDF 병합 진행 중 ({len(pdf_files)}개)..."))
+                        ok, out_pdf, msg = merge_pdfs(pdf_files, sort_by_name=sort_flag)
+                        if ok:
+                            self._ui_queue.put(("log", f"📑 {msg}"))
+                            self._ui_queue.put(("log", f"   -> {os.path.basename(out_pdf)}"))
+                            self._ui_queue.put(("job_done", "info", "완료", f"PDF {len(pdf_files)}개가 병합되었습니다.\n저장: {os.path.basename(out_pdf)}"))
+                        else:
+                            self._ui_queue.put(("log", f"❌ {msg}"))
+                            self._ui_queue.put(("job_done", "err", "오류", msg))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ PDF 병합 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"PDF 병합 중 오류가 발생했습니다:\n{ex}"))
+
+                threading.Thread(target=_merge_worker, daemon=True).start()
 
             elif mode == "split":
                 pdf_files = [p for p in paths if p.lower().endswith('.pdf')]
@@ -2029,19 +2417,27 @@ def launch_main_gui():
                     return
 
                 range_text = self.split_range_var.get().strip()
-                total_created = 0
-                for pf in pdf_files:
-                    ok, created, msg = split_or_extract_pdf(pf, range_text)
-                    if ok:
-                        total_created += len(created)
-                        self.log(f"✂️ [{os.path.basename(pf)}] {msg}")
-                        for cp in created:
-                            self.log(f"   -> {os.path.basename(cp)}")
-                    else:
-                        self.log(f"❌ [{os.path.basename(pf)}] {msg}")
+                self._set_busy(True, "분할 중...")
 
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("완료", f"총 {total_created}개 PDF 파일이 생성되었습니다.")
+                def _split_worker():
+                    try:
+                        self._ui_queue.put(("log", f"✂️ PDF 분할·추출 진행 중 ({len(pdf_files)}개)..."))
+                        total_created = 0
+                        for pf in pdf_files:
+                            ok, created, msg = split_or_extract_pdf(pf, range_text)
+                            if ok:
+                                total_created += len(created)
+                                self._ui_queue.put(("log", f"✂️ [{os.path.basename(pf)}] {msg}"))
+                                for cp in created:
+                                    self._ui_queue.put(("log", f"   -> {os.path.basename(cp)}"))
+                            else:
+                                self._ui_queue.put(("log", f"❌ [{os.path.basename(pf)}] {msg}"))
+                        self._ui_queue.put(("job_done", "info", "완료", f"총 {total_created}개 PDF 파일이 생성되었습니다."))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ PDF 분할 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"PDF 분할 중 오류가 발생했습니다:\n{ex}"))
+
+                threading.Thread(target=_split_worker, daemon=True).start()
 
             elif mode == "compress":
                 pdf_files = [p for p in paths if p.lower().endswith('.pdf')]
@@ -2052,19 +2448,25 @@ def launch_main_gui():
                 is_high = "고압축" in self.compress_level_var.get()
                 dpi_val = 100 if is_high else 150
                 quality_val = 70 if is_high else 78
+                self._set_busy(True, "압축 중...")
 
-                self.log(f"📉 PDF 압축 진행 중 ({len(pdf_files)}개)...")
-                succ_cnt = 0
-                for pf in pdf_files:
-                    ok, out_p, msg = compress_pdf(pf, dpi=dpi_val, quality=quality_val)
-                    if ok:
-                        succ_cnt += 1
-                        self.log(f"   • [{os.path.basename(pf)}] {msg}")
-                    else:
-                        self.log(f"   ❌ [{os.path.basename(pf)}] {msg}")
+                def _compress_worker():
+                    try:
+                        self._ui_queue.put(("log", f"📉 PDF 압축 진행 중 ({len(pdf_files)}개)..."))
+                        succ_cnt = 0
+                        for pf in pdf_files:
+                            ok, out_p, msg = compress_pdf(pf, dpi=dpi_val, quality=quality_val)
+                            if ok:
+                                succ_cnt += 1
+                                self._ui_queue.put(("log", f"   • [{os.path.basename(pf)}] {msg}"))
+                            else:
+                                self._ui_queue.put(("log", f"   ❌ [{os.path.basename(pf)}] {msg}"))
+                        self._ui_queue.put(("job_done", "info", "완료", f"{succ_cnt}개 PDF의 압축이 완료되었습니다."))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ PDF 압축 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"PDF 압축 중 오류가 발생했습니다:\n{ex}"))
 
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("완료", f"{succ_cnt}개 PDF의 압축이 완료되었습니다.")
+                threading.Thread(target=_compress_worker, daemon=True).start()
 
             elif mode == "rotate":
                 pdf_files = [p for p in paths if p.lower().endswith('.pdf')]
@@ -2074,19 +2476,25 @@ def launch_main_gui():
 
                 rot_val = self.rotate_angle_var.get()
                 ang = 180 if "180" in rot_val else (270 if "270" in rot_val else 90)
+                self._set_busy(True, "회전 중...")
 
-                self.log(f"🔄 PDF {ang}도 회전 진행 중 ({len(pdf_files)}개)...")
-                succ_cnt = 0
-                for pf in pdf_files:
-                    ok, out_p, msg = rotate_pdf(pf, angle=ang)
-                    if ok:
-                        succ_cnt += 1
-                        self.log(f"   • [{os.path.basename(pf)}] {msg}")
-                    else:
-                        self.log(f"   ❌ [{os.path.basename(pf)}] {msg}")
+                def _rotate_worker():
+                    try:
+                        self._ui_queue.put(("log", f"🔄 PDF {ang}도 회전 진행 중 ({len(pdf_files)}개)..."))
+                        succ_cnt = 0
+                        for pf in pdf_files:
+                            ok, out_p, msg = rotate_pdf(pf, angle=ang)
+                            if ok:
+                                succ_cnt += 1
+                                self._ui_queue.put(("log", f"   • [{os.path.basename(pf)}] {msg}"))
+                            else:
+                                self._ui_queue.put(("log", f"   ❌ [{os.path.basename(pf)}] {msg}"))
+                        self._ui_queue.put(("job_done", "info", "완료", f"{succ_cnt}개 PDF가 회전되었습니다."))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ PDF 회전 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"PDF 회전 중 오류가 발생했습니다:\n{ex}"))
 
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("완료", f"{succ_cnt}개 PDF가 회전되었습니다.")
+                threading.Thread(target=_rotate_worker, daemon=True).start()
 
             elif mode == "repair":
                 pdf_files = [p for p in paths if p.lower().endswith('.pdf')]
@@ -2095,28 +2503,35 @@ def launch_main_gui():
                     return
 
                 fallback_flag = self.repair_fallback_var.get()
-                self.log(f"🛡️ PDF 복구·잠금해제 진행 중 ({len(pdf_files)}개)...")
-                succ_cnt = 0
-                fail_cnt = 0
-                for pf in pdf_files:
-                    ok, out_p, msg = repair_and_unlock_pdf(pf, fallback_rasterize=fallback_flag)
-                    if ok:
-                        succ_cnt += 1
-                        self.log(f"   • [{os.path.basename(pf)}] {msg}")
-                        self.log(f"     -> {os.path.basename(out_p)}")
-                    else:
-                        fail_cnt += 1
-                        self.log(f"   ⚠️ [{os.path.basename(pf)}] {msg}")
+                self._set_busy(True, "복구 중...")
 
-                if succ_cnt > 0:
-                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                    summary = f"{succ_cnt}개 PDF의 복구·잠금해제가 완료되었습니다."
-                    if fail_cnt > 0:
-                        summary += f"\n(제외/실패 {fail_cnt}건은 처리 내역을 확인하세요.)"
-                    messagebox.showinfo("완료", summary)
-                else:
-                    winsound.MessageBeep(winsound.MB_ICONHAND)
-                    messagebox.showwarning("처리 불가", "복구·잠금해제된 PDF가 없습니다.\n하단 처리 내역을 확인하세요.")
+                def _repair_worker():
+                    try:
+                        self._ui_queue.put(("log", f"🛡️ PDF 복구·잠금해제 진행 중 ({len(pdf_files)}개)..."))
+                        succ_cnt = 0
+                        fail_cnt = 0
+                        for pf in pdf_files:
+                            ok, out_p, msg = repair_and_unlock_pdf(pf, fallback_rasterize=fallback_flag)
+                            if ok:
+                                succ_cnt += 1
+                                self._ui_queue.put(("log", f"   • [{os.path.basename(pf)}] {msg}"))
+                                self._ui_queue.put(("log", f"     -> {os.path.basename(out_p)}"))
+                            else:
+                                fail_cnt += 1
+                                self._ui_queue.put(("log", f"   ⚠️ [{os.path.basename(pf)}] {msg}"))
+
+                        if succ_cnt > 0:
+                            summary = f"{succ_cnt}개 PDF의 복구·잠금해제가 완료되었습니다."
+                            if fail_cnt > 0:
+                                summary += f"\n(제외/실패 {fail_cnt}건은 처리 내역을 확인하세요.)"
+                            self._ui_queue.put(("job_done", "info", "완료", summary))
+                        else:
+                            self._ui_queue.put(("job_done", "warn", "처리 불가", "복구·잠금해제된 PDF가 없습니다.\n하단 처리 내역을 확인하세요."))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ PDF 복구 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"PDF 복구 중 오류가 발생했습니다:\n{ex}"))
+
+                threading.Thread(target=_repair_worker, daemon=True).start()
 
         def _on_register_menu(self):
             ok, msg = register_context_menu()
