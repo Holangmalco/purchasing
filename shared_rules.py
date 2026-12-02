@@ -769,7 +769,10 @@ def evaluate_split_procurement_risk(
     window_days=SPLIT_PROCUREMENT_WINDOW_DAYS,
     alert_window_days=SPLIT_PROCUREMENT_ALERT_WINDOW_DAYS,
 ):
-    """구매요구번호 날짜 기준으로 동일과제·동일업체 구매 이력을 2단계로 검증합니다.
+    """요청분석일자(분석일) 기준으로 동일과제·동일업체 구매 이력을 2단계로 검증합니다.
+
+    (임시저장 후 시차를 두고 상신되는 건을 놓치지 않도록 구매요구번호보다 요청분석일자를 최우선 사용하며,
+    요청분석일자가 비어 있는 과거 행만 구매요구번호 날짜로 폴백합니다.)
 
     - 2개월 이내(`alert_window_days`, 기본 62일): `alert_matches`에 포함 -> 화면 경고 알람 대상
     - 1개월 이내(`window_days`, 기본 31일): `matches`·`warn_msgs`에 포함 -> 결재의견 표기 및 2,200만 원 초과 시 반려 대상
@@ -777,10 +780,7 @@ def evaluate_split_procurement_risk(
     curr_req_str = normalize_req_no(current_req_no)
     curr_amt_int = parse_krw_amount(current_amt)
     ref_today = today or today_kst()
-    curr_req_date = extract_date_from_req_no(curr_req_str) if curr_req_str else None
-    if curr_req_date and (curr_req_date - ref_today).days > 2:
-        curr_req_date = None
-    anchor_date = curr_req_date or ref_today
+    anchor_date = ref_today
     eff_alert_days = max(int(alert_window_days), int(window_days))
 
     empty_res = {
@@ -829,7 +829,7 @@ def evaluate_split_procurement_risk(
                 if cur_v is None or str(cur_v).strip() == "" or _is_placeholder_text(cur_v) or not _is_placeholder_text(v):
                     existing[k] = v
 
-    max_allowed_date = max(ref_today, anchor_date) + datetime.timedelta(days=2)
+    max_allowed_date = anchor_date + datetime.timedelta(days=2)
     matches_1m = []
     matches_2m_only = []
 
@@ -841,25 +841,24 @@ def evaluate_split_procurement_risk(
         if not is_same_vendor_record(vendor_name, vendor_biz, r.get("업체명", ""), r.get("사업자번호", "")):
             continue
 
-        # 구매요구번호 앞 8자리(YYYYMMDD)를 최우선 기준으로 사용하고, 없는 경우에만 요청분석일자로 폴백
-        r_req_date = extract_date_from_req_no(r_req)
-        if r_req_date is not None:
-            r_date = r_req_date
-            date_source = "req_no"
-        else:
-            r_date = parse_record_kst_date(r.get("요청분석일자", ""))
+        # 요청분석일자(분석일)를 최우선 기준으로 사용하고, 누락된 과거 행만 구매요구번호 날짜로 폴백
+        r_analyzed_date = parse_record_kst_date(r.get("요청분석일자", ""))
+        if r_analyzed_date is not None:
+            r_date = r_analyzed_date
             date_source = "analyzed_at"
+        else:
+            r_date = extract_date_from_req_no(r_req)
+            date_source = "req_no"
         if not r_date:
             continue
         if r_date > max_allowed_date:
             continue
 
         diff_days = (anchor_date - r_date).days
-        abs_diff = abs(diff_days)
-        if abs_diff > eff_alert_days:
+        if diff_days < -2 or diff_days > eff_alert_days:
             continue
 
-        tier = "1m" if abs_diff <= window_days else "2m"
+        tier = "1m" if diff_days <= window_days else "2m"
         amt_num = parse_krw_amount(r.get("구매요청액", 0))
         entry = {
             "req_no": r_req,

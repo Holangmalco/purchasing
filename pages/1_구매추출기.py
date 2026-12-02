@@ -942,7 +942,7 @@ def _parse_record_kst_date(val, req_no=""):
 
 def check_split_procurement_risk(project_no, vendor_name, vendor_biz, current_req_no, current_amt, return_detail=False):
     """
-    구매요구번호 날짜 기준으로 동일 과제·동일 업체 구매 이력을 검증합니다.
+    분석일(요청분석일자) 기준으로 동일 과제·동일 업체 구매 이력을 검증합니다.
     - 2개월(62일) 이내: 화면 경고 알람 대상(`alert_matches`)
     - 1개월(31일) 이내: 결재의견 표기(`warn_msgs`) 및 2,200만 원 초과 시 반려 사유 생성
     """
@@ -3183,7 +3183,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         ai = st.session_state.get(SESSION_AI_KEY, {})
         if isinstance(ai, list): ai = ai[0] if len(ai) > 0 else {} 
 
-        # 동일과제·동일업체 구매요구번호 기준 2개월 이내 경고 알람 / 1개월 이내 결재의견·반려 검증
+        # 동일과제·동일업체 분석일 기준 2개월 이내 경고 알람 / 1개월 이내 결재의견·반려 검증
         curr_ven = st.session_state.get("req_in_ven") or (ai.get('사업자등록증_상호명') or ai.get('업체명', '') if ai else '')
         curr_biz = st.session_state.get("req_in_biz") or (ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '') if ai else '')
         curr_p_no = base_data.get('p_no', '')
@@ -3212,7 +3212,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 else ""
             )
             st.warning(
-                f"⚠️ **[경고 알람] 동일과제·동일업체 구매요구번호 기준 2개월 이내 이력 감지 (총 {len(dup_alert_matches)}건)**\n\n"
+                f"⚠️ **[경고 알람] 동일과제·동일업체 분석일 기준 2개월 이내 이력 감지 (총 {len(dup_alert_matches)}건)**\n\n"
                 f"- 감지 구분: {' / '.join(top_tier_parts)} | 2개월 누적 합계: **`{dup_total_2m:,}원`**\n"
                 f"- 하단 상세 내역에서 구매요구번호별 금액과 실제 계약일 중복 여부를 확인하세요."
                 f"{top_over_2m_msg}"
@@ -3680,7 +3680,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         else:
             st.warning("품목 내역이 없습니다.")
         
-        # 동일과제/동일업체 구매요구번호 기준 2개월 이내 경고 알람 / 1개월 이내 결재의견·반려 상세 배너 렌더링
+        # 동일과제/동일업체 분석일 기준 2개월 이내 경고 알람 / 1개월 이내 결재의견·반려 상세 배너 렌더링
         if not GSHEETS_URL:
             st.warning("⚠️ `GSHEETS_URL` 미설정 상태라 로컬 캐시 기준으로만 동일과제·업체 누적 금액을 검증합니다.")
         elif st.session_state.get("_gsheets_last_error"):
@@ -3695,7 +3695,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 lines = []
                 for m in rows:
                     tier_badge = "🔴 `1개월 이내 · 결재의견 반영`" if m.get("window") == "1m" else "🟠 `1~2개월 이내 · 경고 알람`"
-                    date_lbl = "요구일" if m.get("date_source", "req_no") == "req_no" else "분석일"
+                    date_lbl = "분석일" if m.get("date_source", "analyzed_at") == "analyzed_at" else "요구일(폴백)"
                     diff_txt = _fmt_days_diff(m.get("days_diff", 0))
                     lines.append(
                         f"  - {tier_badge} `{m['req_no']}` | {date_lbl} `{m['date']}` ({diff_txt}) | {m.get('ven') or curr_ven} | **`{m['amt']:,}원`**"
@@ -3716,9 +3716,9 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                         else ""
                     )
                     st.error(
-                        f"🚨 **[반려 대상] 동일과제·동일업체 1개월 이내 누적 2,200만 원 초과** (기준일: `{anchor_disp}`)\n\n"
+                        f"🚨 **[반려 대상] 동일과제·동일업체 1개월 이내 누적 2,200만 원 초과** (분석일 기준: `{anchor_disp}`)\n\n"
                         f"- **과제번호**: `{curr_p_no}` / **업체명**: `{curr_ven}`\n"
-                        f"- **구매요구번호 기준 2개월 이내 이력 (총 {len(dup_alert_matches)}건 / 1개월 이내 {len(dup_matches)}건 소계 `{past_total_1m:,}원`)**:\n{req_rows_md}\n"
+                        f"- **분석일 기준 2개월 이내 이력 (총 {len(dup_alert_matches)}건 / 1개월 이내 {len(dup_matches)}건 소계 `{past_total_1m:,}원`)**:\n{req_rows_md}\n"
                         f"- **현재 요청건**: `{curr_req_no}` | **`{total_amt:,}원`**\n"
                         f"- **1개월 이내 누적 합계액**: **`{dup_total:,}원`** (기준 22,000,000원 대비 **`+{over_amt:,}원` 초과**)"
                         f"{extra_2m_line}\n\n"
@@ -3739,9 +3739,9 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                                 f"\n- **2개월 전체 누적 합계 (총 {len(dup_alert_matches)}건 + 현재건)**: **`{dup_total_2m:,}원`**"
                             )
                     st.warning(
-                        f"⚠️ **[경고 알람] 동일과제·동일업체 구매요청 이력 감지 (2개월 이내 총 {len(dup_alert_matches)}건 / 기준일: `{anchor_disp}`)**\n\n"
+                        f"⚠️ **[경고 알람] 동일과제·동일업체 구매요청 이력 감지 (2개월 이내 총 {len(dup_alert_matches)}건 / 분석일 기준: `{anchor_disp}`)**\n\n"
                         f"- **과제번호**: `{curr_p_no}` / **업체명**: `{curr_ven}`\n"
-                        f"- **구매요구번호 기준 2개월 이내 이력 (1개월 이내 {len(dup_matches)}건 소계 `{past_total_1m:,}원`)**:\n{req_rows_md}\n"
+                        f"- **분석일 기준 2개월 이내 이력 (1개월 이내 {len(dup_matches)}건 소계 `{past_total_1m:,}원`)**:\n{req_rows_md}\n"
                         f"- **현재 요청건**: `{curr_req_no}` | **`{total_amt:,}원`**\n"
                         f"- **1개월 이내 누적 합계액**: **`{dup_total:,}원`** (2,200만 원 기준까지 `{remain_amt:,}원` 여유)"
                         f"{extra_2m_block}\n\n"
@@ -3755,12 +3755,12 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                         remain_2m = SPLIT_PROCUREMENT_LIMIT_KRW - dup_total_2m
                         sum_2m_note = f"2,200만 원 기준까지 `{remain_2m:,}원` 여유"
                     st.warning(
-                        f"⚠️ **[경고 알람] 동일과제·동일업체 2개월 이내(1~2개월) 구매요청 이력 감지 (총 {len(dup_ext_matches)}건 / 기준일: `{anchor_disp}`)**\n\n"
+                        f"⚠️ **[경고 알람] 동일과제·동일업체 2개월 이내(1~2개월) 구매요청 이력 감지 (총 {len(dup_ext_matches)}건 / 분석일 기준: `{anchor_disp}`)**\n\n"
                         f"- **과제번호**: `{curr_p_no}` / **업체명**: `{curr_ven}`\n"
-                        f"- **구매요구번호 기준 1~2개월 이내 이력 (총 {len(dup_ext_matches)}건 / 소계 `{past_total_2m:,}원`)**:\n{req_rows_md}\n"
+                        f"- **분석일 기준 1~2개월 이내 이력 (총 {len(dup_ext_matches)}건 / 소계 `{past_total_2m:,}원`)**:\n{req_rows_md}\n"
                         f"- **현재 요청건**: `{curr_req_no}` | **`{total_amt:,}원`**\n"
                         f"- **2개월 누적 합계액**: **`{dup_total_2m:,}원`** ({sum_2m_note})\n\n"
-                        f"📌 구매요구번호 기준 1개월을 초과한 건이므로 **결재의견 '2. 확인사항'에는 자동 표기되지 않으며**, 실제 계약 체결일 기준 중복 여부 확인용 경고 알람입니다."
+                        f"📌 분석일 기준 1개월을 초과한 건이므로 **결재의견 '2. 확인사항'에는 자동 표기되지 않으며**, 실제 계약 체결일 기준 중복 여부 확인용 경고 알람입니다."
                     )
 
         ai_phone = ai.get('연락처', '') if ai else ''
