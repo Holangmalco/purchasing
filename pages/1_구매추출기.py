@@ -3506,15 +3506,17 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                             
                             for ai_itm in ai_items:
                                 ai_name = ai_itm.get('품명', '')
-                                ai_qty = safe_int(ai_itm.get('수량', 1)) or 1
-                                ai_unit_price = safe_int(ai_itm.get('단가', 0))
-                                ai_total_price = safe_int(ai_itm.get('금액', 0))
-                                if ai_total_price == 0: ai_total_price = ai_unit_price * ai_qty
+                                raw_ai_qty = _shared_parse_decimal_amount(ai_itm.get('수량', 1)) or 1.0
+                                ai_qty = int(raw_ai_qty) if raw_ai_qty == int(raw_ai_qty) else raw_ai_qty
+                                ai_unit_price = _shared_parse_decimal_amount(ai_itm.get('단가', 0)) if is_overseas_ai else safe_int(ai_itm.get('단가', 0))
+                                ai_total_price = _shared_parse_decimal_amount(ai_itm.get('금액', 0)) if is_overseas_ai else safe_int(ai_itm.get('금액', 0))
+                                if ai_total_price == 0:
+                                    ai_total_price = round(ai_unit_price * raw_ai_qty, 2) if is_overseas_ai else int(round(ai_unit_price * raw_ai_qty))
                                 
                                 text_score = difflib.SequenceMatcher(None, re.sub(r'[^\w가-힣]', '', str(erp_name)).lower(), re.sub(r'[^\w가-힣]', '', str(ai_name)).lower()).ratio() * 100
                                 
                                 price_score = 0
-                                if erp_price > 0 and ai_total_price > 0:
+                                if not is_overseas_ai and erp_price > 0 and ai_total_price > 0:
                                     if erp_price == ai_total_price: 
                                         price_score = 500  
                                     elif erp_price == round(ai_total_price * 1.1): 
@@ -3549,20 +3551,27 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
 
                         for idx_q, q_itm in enumerate(ai_items, 1):
                             q_nm = str(q_itm.get('품명', '')).strip()
-                            q_qty = safe_int(q_itm.get('수량', 0))
-                            q_up = safe_int(q_itm.get('단가', 0))
-                            q_amt = safe_int(q_itm.get('금액', 0))
+                            q_qty_raw = _shared_parse_decimal_amount(q_itm.get('수량', 0))
+                            q_qty = int(q_qty_raw) if q_qty_raw == int(q_qty_raw) else q_qty_raw
+                            q_up_dec = _shared_parse_decimal_amount(q_itm.get('단가', 0))
+                            q_amt_dec = _shared_parse_decimal_amount(q_itm.get('금액', 0))
+                            q_up = int(q_up_dec) if (not is_overseas_ai and q_up_dec == int(q_up_dec)) else q_up_dec
+                            q_amt = int(q_amt_dec) if (not is_overseas_ai and q_amt_dec == int(q_amt_dec)) else q_amt_dec
 
                             if any(kw in q_nm for kw in extra_fee_kws):
-                                fee_amt_val = q_amt if q_amt != 0 else (q_up * (q_qty or 1))
-                                detected_fee_items.append(f"{q_nm}({fee_amt_val:,}원)")
+                                fee_amt_val = q_amt if q_amt != 0 else round(q_up * (q_qty_raw or 1), 2)
+                                detected_fee_items.append(f"{q_nm}({_shared_format_quote_amount(fee_amt_val, ai_currency)})")
 
-                            if q_qty > 0 and q_up > 0 and q_amt > 0:
-                                expected_supply = q_up * q_qty
-                                expected_vat_inc = round(expected_supply * 1.1)
-                                if abs(expected_supply - q_amt) > 10 and abs(expected_vat_inc - q_amt) > 10:
+                            if q_qty_raw > 0 and q_up > 0 and q_amt > 0:
+                                expected_supply = round(q_up * q_qty_raw, 2)
+                                expected_vat_inc = round(expected_supply * 1.1, 2)
+                                tol = 0.05 if (is_overseas_ai or not isinstance(q_up, int)) else 10
+                                if abs(expected_supply - q_amt) > tol and (is_overseas_ai or abs(expected_vat_inc - q_amt) > tol):
+                                    up_disp = _shared_format_quote_amount(q_up, ai_currency) if is_overseas_ai else (f"{q_up:,}" if isinstance(q_up, int) else f"{q_up:,.2f}")
+                                    exp_disp = _shared_format_quote_amount(expected_supply, ai_currency)
+                                    amt_disp = _shared_format_quote_amount(q_amt, ai_currency)
                                     arith_notes.append(
-                                        f"견적 품목 {idx_q}번 `{q_nm}`: 단가({q_up:,}) × 수량({q_qty}) = {expected_supply:,}원 ↔ 표기 금액({q_amt:,}원)"
+                                        f"견적 품목 {idx_q}번 `{q_nm}`: 단가({up_disp}) × 수량({q_qty}) = {exp_disp} ↔ 표기 금액({amt_disp})"
                                     )
 
                         if detected_fee_items:
