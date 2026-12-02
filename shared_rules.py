@@ -372,6 +372,7 @@ def parse_gemini_api_keys(*raw_values):
 
 SPLIT_PROCUREMENT_LIMIT_KRW = 22_000_000
 SPLIT_PROCUREMENT_WINDOW_DAYS = 31
+SPLIT_PROCUREMENT_ALERT_WINDOW_DAYS = 62
 
 _PLACEHOLDER_VALUES = {"미검출", "없음", "확인불가", "확인 불가", "n/a", "none", "null", "-"}
 _LEGAL_ENTITY_TOKENS = {
@@ -766,14 +767,34 @@ def evaluate_split_procurement_risk(
     today=None,
     limit_krw=SPLIT_PROCUREMENT_LIMIT_KRW,
     window_days=SPLIT_PROCUREMENT_WINDOW_DAYS,
+    alert_window_days=SPLIT_PROCUREMENT_ALERT_WINDOW_DAYS,
 ):
-    """동일과제·동일업체 1개월 이내 모든 구매요구번호를 집계하고 2,200만 원 초과 시 반려 사유를 생성합니다."""
+    """구매요구번호 날짜 기준으로 동일과제·동일업체 구매 이력을 2단계로 검증합니다.
+
+    - 2개월 이내(`alert_window_days`, 기본 62일): `alert_matches`에 포함 -> 화면 경고 알람 대상
+    - 1개월 이내(`window_days`, 기본 31일): `matches`·`warn_msgs`에 포함 -> 결재의견 표기 및 2,200만 원 초과 시 반려 대상
+    """
+    curr_req_str = normalize_req_no(current_req_no)
+    curr_amt_int = parse_krw_amount(current_amt)
+    ref_today = today or today_kst()
+    curr_req_date = extract_date_from_req_no(curr_req_str) if curr_req_str else None
+    if curr_req_date and (curr_req_date - ref_today).days > 2:
+        curr_req_date = None
+    anchor_date = curr_req_date or ref_today
+    eff_alert_days = max(int(alert_window_days), int(window_days))
+
     empty_res = {
+        "anchor_date": anchor_date.strftime("%Y-%m-%d"),
         "matches": [],
+        "extended_matches": [],
+        "alert_matches": [],
         "past_total": 0,
-        "current_amt": parse_krw_amount(current_amt),
+        "past_total_2m": 0,
+        "current_amt": curr_amt_int,
         "combined_total": 0,
+        "combined_total_2m": 0,
         "is_over_limit": False,
+        "is_over_limit_2m": False,
         "warn_msgs": [],
         "reject_reason": None,
     }
@@ -785,13 +806,6 @@ def evaluate_split_procurement_risk(
     curr_ven_variants = vendor_name_variants(vendor_name)
     if not clean_curr_biz and not curr_ven_variants:
         return empty_res
-
-    curr_req_str = normalize_req_no(current_req_no)
-    curr_amt_int = parse_krw_amount(current_amt)
-    ref_today = today or today_kst()
-    curr_req_date = extract_date_from_req_no(curr_req_str) if curr_req_str else None
-    if curr_req_date and (curr_req_date - ref_today).days > 2:
-        curr_req_date = None
 
     # 동일 구매요구번호가 원본 입력에 중복 포함돼도 최신/완전 레코드 1건으로 병합해 전수 검사
     deduped = {}
@@ -815,7 +829,10 @@ def evaluate_split_procurement_risk(
                 if cur_v is None or str(cur_v).strip() == "" or _is_placeholder_text(cur_v) or not _is_placeholder_text(v):
                     existing[k] = v
 
-    matching_records = []
+    max_allowed_date = max(ref_today, anchor_date) + datetime.timedelta(days=2)
+    matches_1m = []
+    matches_2m_only = []
+
     for r_req, r in deduped.items():
         clean_r_pno = normalize_project_no(r.get("과제번호", ""))
         if not clean_r_pno or clean_r_pno != clean_curr_pno:
@@ -824,74 +841,105 @@ def evaluate_split_procurement_risk(
         if not is_same_vendor_record(vendor_name, vendor_biz, r.get("업체명", ""), r.get("사업자번호", "")):
             continue
 
-        r_date = parse_record_kst_date(r.get("요청분석일자", ""), req_no=r_req)
+        # 구매요구번호 앞 8자리(YYYYMMDD)를 최우선 기준으로 사용하고, 없는 경우에만 요청분석일자로 폴백
+        r_req_date = extract_date_from_req_no(r_req)
+        if r_req_date is not None:
+            r_date = r_req_date
+            date_source = "req_no"
+        else:
+            r_date = parse_record_kst_date(r.get("요청분석일자", ""))
+            date_source = "analyzed_at"
         if not r_date:
             continue
-
-        diff_today = (ref_today - r_date).days
-        in_today_window = (-2 <= diff_today <= window_days)
-        in_req_window = bool(
-            curr_req_date
-            and (-2 <= (curr_req_date - r_date).days <= window_days)
-            and ((r_date - ref_today).days <= 2)
-        )
-        if not (in_today_window or in_req_window):
+        if r_date > max_allowed_date:
             continue
 
+        diff_days = (anchor_date - r_date).days
+        abs_diff = abs(diff_days)
+        if abs_diff > eff_alert_days:
+            continue
+
+        tier = "1m" if abs_diff <= window_days else "2m"
         amt_num = parse_krw_amount(r.get("구매요청액", 0))
-        matching_records.append({
+        entry = {
             "req_no": r_req,
             "date": r_date.strftime("%Y-%m-%d"),
+            "date_source": date_source,
+            "days_diff": diff_days,
+            "window": tier,
             "amt": amt_num,
             "ven": str(r.get("업체명", "")).strip(),
             "biz": str(r.get("사업자번호", "")).strip(),
-        })
+        }
+        if tier == "1m":
+            matches_1m.append(entry)
+        else:
+            matches_2m_only.append(entry)
 
-    if not matching_records:
+    if not matches_1m and not matches_2m_only:
         return empty_res
 
-    matching_records.sort(key=lambda x: (x.get("date", ""), x.get("req_no", "")))
-    past_sum = sum(m["amt"] for m in matching_records)
-    combined_total = past_sum + curr_amt_int
-    is_over_limit = combined_total > limit_krw
+    matches_1m.sort(key=lambda x: (x.get("date", ""), x.get("req_no", "")))
+    matches_2m_only.sort(key=lambda x: (x.get("date", ""), x.get("req_no", "")))
+    all_alert_matches = sorted(
+        matches_1m + matches_2m_only,
+        key=lambda x: (x.get("date", ""), x.get("req_no", "")),
+    )
 
-    if len(matching_records) == 1:
-        warn_msg = (
-            f"구매요구번호 {matching_records[0]['req_no']}건 동일과제, 동일업체 / "
-            f"총 구매요청액 {combined_total:,}원"
-        )
-    else:
-        req_breakdown = ", ".join(f"{m['req_no']}({m['amt']:,}원)" for m in matching_records)
-        warn_msg = (
-            f"구매요구번호 {req_breakdown} (기존 {len(matching_records)}건) 동일과제, 동일업체 / "
-            f"누적 총 구매요청액 {combined_total:,}원"
-        )
+    past_sum_1m = sum(m["amt"] for m in matches_1m)
+    combined_total_1m = (past_sum_1m + curr_amt_int) if matches_1m else 0
+    is_over_limit_1m = bool(matches_1m and combined_total_1m > limit_krw)
 
+    past_sum_2m = sum(m["amt"] for m in all_alert_matches)
+    combined_total_2m = past_sum_2m + curr_amt_int
+    is_over_limit_2m = combined_total_2m > limit_krw
+
+    warn_msgs = []
     reject_reason = None
-    if is_over_limit:
-        warn_msg += " [1개월 이내 2,200만 원 초과 - 입찰 대상/반려]"
-        past_details = ", ".join(
-            f"{m['req_no']}({m['date']}, {m['amt']:,}원)" for m in matching_records
-        )
-        curr_tag = (
-            f"현재건 {curr_req_str}({curr_amt_int:,}원)"
-            if curr_req_str
-            else f"현재건({curr_amt_int:,}원)"
-        )
-        ven_disp = str(vendor_name or "").strip() or matching_records[-1].get("ven") or "동일업체"
-        reject_reason = (
-            f"동일과제({str(project_no).strip()})·동일업체({ven_disp}) 1개월 이내 누적 구매요청액 2,200만 원 초과 "
-            f"(기존 {len(matching_records)}건: {past_details} + {curr_tag} = 총 {combined_total:,}원 — "
-            f"분할발주 불가 / 입찰 진행 대상)"
-        )
+    if matches_1m:
+        if len(matches_1m) == 1:
+            warn_msg = (
+                f"구매요구번호 {matches_1m[0]['req_no']}건 동일과제, 동일업체 / "
+                f"총 구매요청액 {combined_total_1m:,}원"
+            )
+        else:
+            req_breakdown = ", ".join(f"{m['req_no']}({m['amt']:,}원)" for m in matches_1m)
+            warn_msg = (
+                f"구매요구번호 {req_breakdown} (기존 {len(matches_1m)}건) 동일과제, 동일업체 / "
+                f"누적 총 구매요청액 {combined_total_1m:,}원"
+            )
+
+        if is_over_limit_1m:
+            warn_msg += " [1개월 이내 2,200만 원 초과 - 입찰 대상/반려]"
+            past_details = ", ".join(
+                f"{m['req_no']}({m['date']}, {m['amt']:,}원)" for m in matches_1m
+            )
+            curr_tag = (
+                f"현재건 {curr_req_str}({curr_amt_int:,}원)"
+                if curr_req_str
+                else f"현재건({curr_amt_int:,}원)"
+            )
+            ven_disp = str(vendor_name or "").strip() or matches_1m[-1].get("ven") or "동일업체"
+            reject_reason = (
+                f"동일과제({str(project_no).strip()})·동일업체({ven_disp}) 1개월 이내 누적 구매요청액 2,200만 원 초과 "
+                f"(기존 {len(matches_1m)}건: {past_details} + {curr_tag} = 총 {combined_total_1m:,}원 — "
+                f"분할발주 불가 / 입찰 진행 대상)"
+            )
+        warn_msgs = [warn_msg]
 
     return {
-        "matches": matching_records,
-        "past_total": past_sum,
+        "anchor_date": anchor_date.strftime("%Y-%m-%d"),
+        "matches": matches_1m,
+        "extended_matches": matches_2m_only,
+        "alert_matches": all_alert_matches,
+        "past_total": past_sum_1m,
+        "past_total_2m": past_sum_2m,
         "current_amt": curr_amt_int,
-        "combined_total": combined_total,
-        "is_over_limit": is_over_limit,
-        "warn_msgs": [warn_msg],
+        "combined_total": combined_total_1m,
+        "combined_total_2m": combined_total_2m,
+        "is_over_limit": is_over_limit_1m,
+        "is_over_limit_2m": is_over_limit_2m,
+        "warn_msgs": warn_msgs,
         "reject_reason": reject_reason,
     }
 

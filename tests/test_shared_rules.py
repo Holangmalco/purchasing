@@ -401,4 +401,134 @@ def test_overseas_foreign_currency_quote_and_terms():
     assert "공급사 일방 약관" in alerts_txt
 
 
+def test_split_procurement_two_month_alert_vs_one_month_opinion_by_req_no():
+    today = datetime.date(2026, 12, 2)
+    records = [
+        # 1) 1개월 이내(31일 경계): 2026-11-01 (31일 전) -> 결재의견 + 경고알람 둘 다 포함
+        {
+            "구매요구번호": "202611010001",
+            "과제번호": "2026-0555-01",
+            "업체명": "(주)테스트사이언스",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "5,000,000원",
+            "요청분석일자": "2026-11-01 10:00:00",
+        },
+        # 2) 1~2개월 이내(32일 경계) + 요청분석일자는 최근(11/30)이지만 구매요구번호 날짜(10/31)가 최우선!
+        {
+            "구매요구번호": "202610310002",
+            "과제번호": "2026-0555-01",
+            "업체명": "(주)테스트사이언스",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "12,000,000원",
+            "요청분석일자": "2026-11-30 15:00:00",
+        },
+        # 3) 2개월(62일) 경계: 2026-10-01 (62일 전) -> 경고알람만 포함
+        {
+            "구매요구번호": "202610010003",
+            "과제번호": "2026-0555-01",
+            "업체명": "(주)테스트사이언스",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "4,000,000원",
+            "요청분석일자": "2026-10-01 09:00:00",
+        },
+        # 4) 2개월(62일) 초과(63일 전): 2026-09-30 -> 경고알람·결재의견 모두 제외
+        {
+            "구매요구번호": "202609300004",
+            "과제번호": "2026-0555-01",
+            "업체명": "(주)테스트사이언스",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "9,000,000원",
+            "요청분석일자": "2026-09-30 09:00:00",
+        },
+    ]
+
+    # Case A: 혼합(1개월 1건 + 1~2개월 2건) / 현재건 3,000,000원
+    # - 1개월 누적: 5M + 3M = 8M (반려 X, 결재의견엔 202611010001만 표기!)
+    # - 2개월 누적: (5M + 12M + 4M) + 3M = 24M (>22M 경고 강조!)
+    res_mixed = evaluate_split_procurement_risk(
+        records=records,
+        project_no="2026-0555-01",
+        vendor_name="(주)테스트사이언스",
+        vendor_biz="214-86-85034",
+        current_req_no="202612020001",
+        current_amt=3_000_000,
+        today=today,
+    )
+    assert res_mixed["anchor_date"] == "2026-12-02"
+    assert [m["req_no"] for m in res_mixed["matches"]] == ["202611010001"]
+    assert [m["req_no"] for m in res_mixed["extended_matches"]] == ["202610010003", "202610310002"]
+    assert [m["req_no"] for m in res_mixed["alert_matches"]] == ["202610010003", "202610310002", "202611010001"]
+    assert res_mixed["combined_total"] == 8_000_000
+    assert res_mixed["combined_total_2m"] == 24_000_000
+    assert res_mixed["is_over_limit"] is False
+    assert res_mixed["is_over_limit_2m"] is True
+    assert res_mixed["reject_reason"] is None
+    assert len(res_mixed["warn_msgs"]) == 1
+    assert "202611010001" in res_mixed["warn_msgs"][0]
+    assert "202610310002" not in res_mixed["warn_msgs"][0]
+    assert "202610010003" not in res_mixed["warn_msgs"][0]
+
+    # Case B: 1~2개월 건만 존재(1개월 건 없음) + 2개월 누적 2,200만 원 초과 -> 경고알람만 뜨고 결재의견·반려는 비어있어야 함
+    records_2m_only = [records[1], records[2], records[3]]
+    res_2m_only = evaluate_split_procurement_risk(
+        records=records_2m_only,
+        project_no="2026-0555-01",
+        vendor_name="(주)테스트사이언스",
+        vendor_biz="214-86-85034",
+        current_req_no="202612020001",
+        current_amt=7_000_000,
+        today=today,
+    )
+    assert res_2m_only["matches"] == []
+    assert [m["req_no"] for m in res_2m_only["extended_matches"]] == ["202610010003", "202610310002"]
+    assert [m["req_no"] for m in res_2m_only["alert_matches"]] == ["202610010003", "202610310002"]
+    assert res_2m_only["warn_msgs"] == []
+    assert res_2m_only["reject_reason"] is None
+    assert res_2m_only["is_over_limit"] is False
+    assert res_2m_only["combined_total_2m"] == 23_000_000
+    assert res_2m_only["is_over_limit_2m"] is True
+
+    # Case C: 현재 구매요구번호가 과거 날짜(2026-11-10)이고 DB에 이후 번호(2026-11-15)도 이미 저장된 경우 -> 현재 구매요구번호 날짜 기준으로 양방향 1개월/2개월 판정
+    res_anchor = evaluate_split_procurement_risk(
+        records=[
+            {
+                "구매요구번호": "202611150009",
+                "과제번호": "2026-0555-01",
+                "업체명": "(주)테스트사이언스",
+                "사업자번호": "214-86-85034",
+                "구매요청액": "4,000,000원",
+                "요청분석일자": "2026-11-15 10:00:00",
+            },
+            {
+                "구매요구번호": "202610150001",
+                "과제번호": "2026-0555-01",
+                "업체명": "(주)테스트사이언스",
+                "사업자번호": "214-86-85034",
+                "구매요청액": "3,000,000원",
+                "요청분석일자": "2026-10-15 10:00:00",
+            },
+            {
+                "구매요구번호": "202609200001",
+                "과제번호": "2026-0555-01",
+                "업체명": "(주)테스트사이언스",
+                "사업자번호": "214-86-85034",
+                "구매요청액": "2,000,000원",
+                "요청분석일자": "2026-09-20 10:00:00",
+            },
+        ],
+        project_no="2026-0555-01",
+        vendor_name="(주)테스트사이언스",
+        vendor_biz="214-86-85034",
+        current_req_no="202611100001",
+        current_amt=2_000_000,
+        today=today,
+    )
+    assert res_anchor["anchor_date"] == "2026-11-10"
+    assert [m["req_no"] for m in res_anchor["matches"]] == ["202610150001", "202611150009"]
+    assert [m["req_no"] for m in res_anchor["extended_matches"]] == ["202609200001"]
+    assert res_anchor["combined_total"] == 9_000_000
+    assert res_anchor["combined_total_2m"] == 11_000_000
+
+
+
 
