@@ -2,9 +2,11 @@
 
 import calendar
 import datetime
+import difflib
 import json
 import os
 import re
+import unicodedata
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
@@ -277,21 +279,23 @@ def repair_business_number_ocr(raw_val, own_prefix=""):
     return norm
 
 
-def is_sejong_iacf_recipient(recipient_text):
-    """견적서 수신자가 세종대학교 산학협력단(국문·영문 IACF 변형 포함)인지 판별합니다.
+def classify_sejong_iacf_recipient(recipient_text):
+    """견적서 수신자가 세종대학교 산학협력단인지 3단계('pass' | 'typo' | 'reject')로 판별합니다.
 
-    본교(세종대학교 / Sejong University) 단독 표기는 독립 법인이므로 False를 반환합니다.
+    - 'pass': 국문 '세종대학교 산학협력단(산단)' 또는 영문 IACF 정상 표기
+    - 'typo': '세종대학교 산학렵혁단'처럼 산학협력단 의도가 명확하나 1~2글자 단순 오기/자음 뒤바뀜
+    - 'reject': 본교 단독('세종대학교'/'Sejong University'), 타 기관, 미기재 등 명확한 반려 대상
     """
     raw = str(recipient_text or "").strip()
     if not raw:
-        return False
+        return "reject"
 
-    # 1. 국문 표기 검증
+    # 1. 국문 정상 표기 검증
     r_clean = re.sub(r"\s+", "", raw)
     if "세종대" in r_clean and ("산학협력단" in r_clean or "산단" in r_clean):
-        return True
+        return "pass"
 
-    # 2. 영문 IACF / Industry-Academic(Academy/Academia/University) Cooperation Foundation 검증
+    # 2. 영문 IACF / Industry-Academic(Academy/Academia/University) Cooperation Foundation 정상 검증
     t = raw.lower()
     has_en_iacf = bool(
         re.search(r"industry[- ]?(?:academic|academia|academy|university)[\s\n]+cooperation(?:[\s\n]+foundation)?", t)
@@ -300,9 +304,51 @@ def is_sejong_iacf_recipient(recipient_text):
         or (re.search(r"cooperation[\s\n]+foundation", t) and ("sejong" in t or "sju" in t))
     )
     if has_en_iacf:
-        return True
+        return "pass"
 
-    return False
+    # 3. 국문 단순 오기(오타) 판별 (예: '세종대학교 산학렵혁단', '세종대 산학협럭단', '세종대확교 산학협력단')
+    # 본교 단독('세종대학교')이나 타 대학('서울대학교 산학협력단')은 절대 typo가 아닌 reject 유지!
+    has_sejong_ko = (
+        "세종" in r_clean
+        or any(
+            difflib.SequenceMatcher(None, unicodedata.normalize("NFD", "세종대"), unicodedata.normalize("NFD", r_clean[i:i+3])).ratio() >= 0.78
+            for i in range(max(0, len(r_clean) - 2))
+        )
+    )
+    if has_sejong_ko:
+        target_jamo = unicodedata.normalize("NFD", "산학협력단")
+        ko_only = re.sub(r"[^가-힣]", "", r_clean)
+        for win in (4, 5, 6):
+            for i in range(max(0, len(ko_only) - win + 1)):
+                seg = ko_only[i:i + win]
+                # 반드시 '산' 또는 '단'을 포함하고 자모 유사도가 높아야 단순 오기로 인정
+                if ("산" in seg or "단" in seg) and seg not in ("세종대학교", "세종대학", "대학교"):
+                    ratio = difflib.SequenceMatcher(None, target_jamo, unicodedata.normalize("NFD", seg)).ratio()
+                    if ratio >= 0.72:
+                        return "typo"
+
+    # 4. 영문 단순 오기 판별 (예: 'Sejong Univ. Indsutry-Academy Coperation Foundation')
+    words = re.findall(r"[a-z]+", t)
+    has_sejong_en = any(
+        w == "sejong" or w == "sju" or (len(w) >= 5 and difflib.SequenceMatcher(None, "sejong", w).ratio() >= 0.75)
+        for w in words
+    )
+    if has_sejong_en:
+        has_coop = any(len(w) >= 7 and difflib.SequenceMatcher(None, "cooperation", w).ratio() >= 0.75 for w in words)
+        has_found = any(len(w) >= 7 and difflib.SequenceMatcher(None, "foundation", w).ratio() >= 0.75 for w in words)
+        has_ind = any(len(w) >= 6 and difflib.SequenceMatcher(None, "industry", w).ratio() >= 0.75 for w in words)
+        if (has_coop and has_found) or (has_ind and (has_coop or has_found)):
+            return "typo"
+
+    return "reject"
+
+
+def is_sejong_iacf_recipient(recipient_text):
+    """견적서 수신자가 세종대학교 산학협력단(국문·영문 IACF 변형 포함) 정상 표기인지 판별합니다.
+
+    본교(세종대학교 / Sejong University) 단독 표기는 독립 법인이므로 False를 반환합니다.
+    """
+    return classify_sejong_iacf_recipient(recipient_text) == "pass"
 
 
 def parse_gemini_api_keys(*raw_values):
@@ -1187,8 +1233,90 @@ def compute_quote_expiry(issue_date_str, validity_text, notes_text=""):
     }
 
 
-def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_text="", item_sum=0):
-    """견적서 부가세 별도/포함/면세 여부를 판별하고 부가세 누락 시 10%를 가산한 최종 총액을 산출합니다."""
+def normalize_currency_code(val, notes_text=""):
+    """통화 표기('US $', 'USD', '$', 'EUR', '€', 'JPY', '¥', '원', 'KRW' 등)를 ISO 코드로 정규화합니다."""
+    raw = str(val or "").strip()
+    low = raw.lower()
+    if not raw or low in ("krw", "원", "원화", "₩", "won", "korean won"):
+        # 명시 통화가 비었더라도 notes_text가 순수 영문 외화 기호만 포함하는지 확인하지 않고 기본 KRW 반환
+        if raw:
+            return "KRW"
+    if re.search(r"\busd\b|us\s*\$|u\.s\.?\s*\$|dollar|\$", low):
+        return "USD"
+    if re.search(r"\beur\b|euro|€", low):
+        return "EUR"
+    if re.search(r"\bjpy\b|yen|엔|¥", low):
+        return "JPY"
+    if re.search(r"\bgbp\b|pound|£", low):
+        return "GBP"
+    if re.search(r"\bcny\b|\brmb\b|위안", low):
+        return "CNY"
+    if re.search(r"\bchf\b", low):
+        return "CHF"
+    if re.search(r"\b(?:aud|cad|sgd|hkd)\b", low):
+        return re.search(r"\b(aud|cad|sgd|hkd)\b", low).group(1).upper()
+    if re.fullmatch(r"[A-Za-z]{3}", raw):
+        return raw.upper()
+    return "KRW"
+
+
+def parse_decimal_amount(val):
+    """외화 소수점 금액('$2,547.05', '509.41', 2547.05)과 원화 금액('9,680,000원')을 손실 없이 float으로 파싱합니다."""
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return 0.0
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", s)
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def format_quote_amount(amount, currency="KRW"):
+    """통화에 맞춰 금액을 포맷합니다 (KRW -> '9,680,000원', USD -> 'USD 2,547.05')."""
+    cur = normalize_currency_code(currency)
+    val = parse_decimal_amount(amount)
+    if cur == "KRW":
+        return f"{int(round(val)):,}원"
+    if cur == "JPY":
+        return f"JPY {int(round(val)):,}"
+    return f"{cur} {val:,.2f}"
+
+
+def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_text="", item_sum=0, currency="KRW", is_overseas=False):
+    """견적서 부가세 별도/포함/면세 여부를 판별하고 부가세 누락 시 10%를 가산한 최종 총액을 산출합니다.
+
+    해외 외화 견적(currency != 'KRW' 또는 is_overseas=True)은 소수점 금액을 보존하고 국내 10% 부가세를 임의 가산하지 않습니다.
+    """
+    cur = normalize_currency_code(currency)
+    overseas_flag = bool(is_overseas or cur != "KRW")
+    if overseas_flag:
+        sup_f = parse_decimal_amount(supply)
+        vat_f = parse_decimal_amount(vat)
+        tot_f = parse_decimal_amount(total)
+        sum_f = parse_decimal_amount(item_sum)
+        if tot_f > 0:
+            final_f = tot_f
+        elif sup_f > 0 and vat_f > 0:
+            final_f = round(sup_f + vat_f, 2)
+        else:
+            final_f = sup_f if sup_f > 0 else sum_f
+        return {
+            "currency": cur,
+            "is_overseas": True,
+            "vat_status": "해외외화",
+            "stated_total": round(final_f, 2),
+            "final_total": round(final_f, 2),
+            "vat_added": False,
+            "added_vat_amt": 0,
+        }
+
     sup = parse_krw_amount(supply)
     v_amt = parse_krw_amount(vat)
     tot = parse_krw_amount(total)
@@ -1229,6 +1357,8 @@ def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_tex
         if tot == 0 or abs(tot - sup) <= 10:
             final_tot = sup + v_amt
             return {
+                "currency": "KRW",
+                "is_overseas": False,
                 "vat_status": "포함" if status == "미기재" else status,
                 "stated_total": tot or sup,
                 "final_total": final_tot,
@@ -1236,6 +1366,8 @@ def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_tex
                 "added_vat_amt": v_amt,
             }
         return {
+            "currency": "KRW",
+            "is_overseas": False,
             "vat_status": "포함" if status in ("미기재", "별도") and abs(tot - (sup + v_amt)) <= 10 else (status if status != "미기재" else "포함"),
             "stated_total": tot,
             "final_total": tot,
@@ -1248,6 +1380,8 @@ def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_tex
     if status == "별도" and base > 0:
         added_vat = round(base * 0.1)
         return {
+            "currency": "KRW",
+            "is_overseas": False,
             "vat_status": "별도",
             "stated_total": base,
             "final_total": base + added_vat,
@@ -1256,6 +1390,8 @@ def resolve_quote_vat_and_total(supply, vat, total, vat_status_str="", notes_tex
         }
 
     return {
+        "currency": "KRW",
+        "is_overseas": False,
         "vat_status": status,
         "stated_total": base,
         "final_total": base,
@@ -1325,8 +1461,14 @@ def analyze_quote_contract_caveats(ai_data, project_end_str="", today=None):
     alerts = []
     details = []
 
-    # 1. 부가세 별도/누락 자동 환산
-    if vat_added and final_total > 0:
+    currency = normalize_currency_code(ai_data.get("통화") or "KRW")
+    is_overseas = bool(ai_data.get("해외업체여부") or currency != "KRW")
+
+    # 1. 해외 외화 견적 또는 부가세 별도/누락 자동 환산
+    if is_overseas:
+        fx_disp = format_quote_amount(ai_data.get("총금액", 0), currency)
+        details.append(f"🌐 **해외 외화 견적**: `{fx_disp}` (환율 적용액·해외송금수수료·관세/통관비 별도 여부 확인)")
+    elif vat_added and final_total > 0:
         alerts.append(
             f"💰 **부가세 별도/누락 자동 환산**: 견적서 표기액 `{stated_total:,}원`에 부가세(`{added_vat:,}원`)를 가산한 "
             f"**총 계약요청 기준액 `{final_total:,}원`**으로 비교·검증했습니다."
@@ -1344,7 +1486,7 @@ def analyze_quote_contract_caveats(ai_data, project_end_str="", today=None):
                 continue
             if re.search(
                 r"선금|선급금|계약금|착수금|중도금|선입금|선결제|선납|현금\s*결제|카드\s*(?:결제\s*)?불가"
-                r"|advance\s*payment|prepayment|upfront|deposit\s*required",
+                r"|advance\s*payment|prepayment|payment\s*in\s*advance|upfront|deposit\s*required|prior\s*to\s*(?:shipment|work|start)",
                 low,
             ):
                 return True
@@ -1356,7 +1498,7 @@ def analyze_quote_contract_caveats(ai_data, project_end_str="", today=None):
             f"🚨 **선금·특수 결제조건 감지**: `{pay_disp}` — 산학협력단 납품·검수 후 대금 지급 원칙과 상충 여부를 계약 전 반드시 확인하세요."
         )
 
-    # 3. 최종 금액 변동 / 별도 추가비용 소지 감지
+    # 3. 최종 금액 변동 / 별도 추가비용 / 해외 공급사 일방 약관 소지 감지
     def _has_price_fluctuation(txt):
         if not txt:
             return False
@@ -1366,18 +1508,24 @@ def analyze_quote_contract_caveats(ai_data, project_end_str="", today=None):
                 continue
             if re.search(
                 r"환율|싯가|시세|단가\s*변동|가격\s*변동|금액\s*변동|재견적|실비\s*정산"
-                r"|추가\s*(?:비용|금액|청구|발생)|별도\s*(?:청구|부과|발생|협의)"
-                r"|(?:운송|배송|택배|설치|시운전|하차|관세|통관|출장|폐기|자재|인건|철거)비?\s*(?:은|는|이|가)?\s*별도"
-                r"|subject\s*to\s*change|fluctuat|additional\s*(?:cost|charge|fee)|excluding\s*(?:shipping|delivery|installation|customs)",
+                r"|추가\s*(?:비용|금액|청구|발생|지급)|별도\s*(?:청구|부과|발생|협의)"
+                r"|(?:운송|배송|택배|설치|시운전|하차|관세|통관|출장|폐기|자재|인건|철거|송금\s*수수료)비?\s*(?:은|는|이|가)?\s*별도"
+                r"|subject\s*to\s*change|fluctuat|additional\s*(?:cost|charge|fee|payment)|new\s*quotation"
+                r"|excluding\s*(?:shipping|delivery|installation|customs|duties|freight|tax)",
                 low,
             ):
                 return True
         return False
 
     if (price_risk and not _is_placeholder_text(price_risk) and not re.search(r"변동\s*없음|추가\s*비용\s*없음", price_risk)) or _has_price_fluctuation("\n".join([*caveats, raw_notes])):
-        risk_disp = price_risk or "견적서 특이사항 내 금액 변동/별도 비용 문구 확인"
+        risk_disp = price_risk or "견적서 특이사항 내 금액 변동/추가비용 문구 확인"
         alerts.append(
             f"⚠️ **최종 금액 변동·별도 비용 소지**: `{risk_disp}` — 계약 체결 전 최종 확정 금액(추가비용 없음)을 반드시 확인하세요."
+        )
+
+    if re.search(r"purchaser\s*shall\s*have\s*no\s*effect|governed\s*by\s*the\s*terms\s*and\s*conditions|발주처\s*조건\s*무효|공급사\s*약관\s*우선", combined_text, flags=re.IGNORECASE):
+        alerts.append(
+            "📜 **공급사 일방 약관(T&C) 우선 조항 감지**: 발주처 계약 조건 무효·공급사 표준약관 우선 적용 문구가 포함되어 있습니다. 외자 계약 시 유의하세요."
         )
 
     # 4. 납기일 ↔ 과제 연차 종료일 초과/임박 검증

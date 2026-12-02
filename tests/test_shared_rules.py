@@ -6,14 +6,18 @@ import json
 from shared_rules import (
     analyze_quote_contract_caveats,
     build_recommended_folder_name,
+    classify_sejong_iacf_recipient,
     compute_quote_expiry,
     estimate_delivery_date,
     evaluate_split_procurement_risk,
+    format_quote_amount,
     is_same_vendor_record,
     is_sejong_iacf_recipient,
     is_valid_business_number,
     merge_db_records,
     normalize_business_number,
+    normalize_currency_code,
+    parse_decimal_amount,
     parse_gemini_api_keys,
     parse_krw_amount,
     parse_record_kst_date,
@@ -343,5 +347,58 @@ def test_analyze_quote_contract_caveats():
     res_safe = analyze_quote_contract_caveats(safe_ai, project_end_str="2026-12-31", today=today)
     assert res_safe["alerts"] == []
     assert any("무상 보증 1년" in d for d in res_safe["details"])
+
+
+def test_recipient_typo_vs_reject_classification():
+    # 정상 통과
+    assert classify_sejong_iacf_recipient("세종대학교 산학협력단") == "pass"
+    assert classify_sejong_iacf_recipient("Sejong University Industry-Academy Cooperation Foundation") == "pass"
+    # 단순 오기 -> 반려가 아니라 육안 확인('typo')
+    assert classify_sejong_iacf_recipient("세종대학교 산학렵혁단 귀중") == "typo"
+    assert classify_sejong_iacf_recipient("세종대학교 산학협럭단") == "typo"
+    assert classify_sejong_iacf_recipient("Sejong University Indsutry-Academy Coperation Foundation") == "typo"
+    # 본교 단독 / 타 기관 / 미기재 -> 명확한 반려('reject') 유지
+    assert classify_sejong_iacf_recipient("세종대학교") == "reject"
+    assert classify_sejong_iacf_recipient("Sejong University") == "reject"
+    assert classify_sejong_iacf_recipient("서울대학교 산학협력단") == "reject"
+    assert classify_sejong_iacf_recipient("") == "reject"
+
+
+def test_overseas_foreign_currency_quote_and_terms():
+    assert normalize_currency_code("US $") == "USD"
+    assert normalize_currency_code("EUR") == "EUR"
+    assert parse_decimal_amount("$2,547.05") == 2547.05
+    assert format_quote_amount(2547.05, "USD") == "USD 2,547.05"
+    assert format_quote_amount(9680000, "KRW") == "9,680,000원"
+
+    # 해외 외화 견적은 소수점 보존 + 국내 부가세 10% 미가산
+    fx_res = resolve_quote_vat_and_total(
+        supply=2547.05, vat=0, total=2547.05, vat_status_str="", currency="USD", is_overseas=True
+    )
+    assert fx_res["is_overseas"] is True
+    assert fx_res["currency"] == "USD"
+    assert fx_res["final_total"] == 2547.05
+    assert fx_res["vat_added"] is False
+
+    # Reaction Biology Corp. 실제 영문 약관(공급사 약관 우선 + 재시험 추가비용) 감지
+    rbc_ai = {
+        "통화": "USD",
+        "해외업체여부": True,
+        "총금액": 2547.05,
+        "금액변동조건": "재시험 요청 시 신규 견적 및 추가 비용 발생",
+        "계약특이사항_목록": ["공급사 표준 약관 우선 적용 및 발주처 조건 무효"],
+        "비고_원문": (
+            "THIS ORDER IS GOVERNED BY THE TERMS AND CONDITIONS AVAILABLE AT http://example.com; "
+            "ANY NEW OR DIFFERENT TERMS OR CONDITIONS PROVIDED BY PURCHASER SHALL HAVE NO EFFECT. "
+            "RETEST REQUESTS WILL REQUIRE A NEW QUOTATION AND ADDITIONAL PAYMENT."
+        ),
+    }
+    caveats = analyze_quote_contract_caveats(rbc_ai)
+    alerts_txt = "\n".join(caveats["alerts"])
+    details_txt = "\n".join(caveats["details"])
+    assert "USD 2,547.05" in details_txt
+    assert "최종 금액 변동" in alerts_txt
+    assert "공급사 일방 약관" in alerts_txt
+
 
 

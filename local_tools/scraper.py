@@ -44,8 +44,10 @@ from shared_rules import (
     compute_quote_expiry,
     extract_req_no,
     extract_special_project_context,
+    format_quote_amount,
     is_safety_center_case,
     load_shared_app_config,
+    normalize_currency_code,
     resolve_quote_vat_and_total,
     sanitize_win_name,
 )
@@ -230,17 +232,19 @@ def analyze_folder_documents(folder_path):
 
     contents = [
         f"🚨 [기준일] 오늘 날짜는 {today_str}입니다.\n"
-        "첨부된 문서 전체(상단 표뿐 아니라 하단 비고·특이사항·각주·작은 글씨 안내문까지 빠짐없이)를 읽고, 반드시 아래 형태의 순수 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 텍스트를 넣지 마.\n"
-        "- 유효기간은 상단 칸이 없더라도 하단 비고의 '발행일로부터 며칠 유효' 같은 문장을 임의 계산하지 말고 '유효기간문구'에 원문 그대로 적어라(없으면 빈칸).\n"
-        "- 부가세 별도 견적서는 문서 숫자를 그대로 적고 '부가세별도여부'를 '별도'로 표시하라(시스템이 자동 환산함).\n"
-        "- 납기, 선금/선급금, 금액변동(환율·운송·설치비 별도), A/S, 취소불가 등 계약 전 알아야 할 모든 특이사항을 '계약특이사항_목록'과 '비고_원문'에 빠짐없이 담아라.\n"
+        "첨부된 문서 전체(국내 서류뿐 아니라 해외 영문 견적서·로고·서명란·하단 비고·영문 Terms & Conditions까지 빠짐없이)를 읽고, 반드시 아래 형태의 순수 JSON 형식으로만 응답해. 절대 마크다운(```json)이나 다른 텍스트를 넣지 마.\n"
+        "- 유효기간은 상단 칸이 없더라도 하단 비고의 '발행일로부터 며칠 유효', 'Valid for 30 days' 같은 문장을 임의 계산하지 말고 '유효기간문구'에 원문 그대로 적어라(없으면 빈칸). Revision/수정일이 있으면 최신 날짜를 발행일자로 기재하라.\n"
+        "- 해외 외화 견적서는 통화('USD', 'EUR' 등)와 해외업체여부('예')를 기재하고 소수점 금액을 그대로 숫자로 적어라. 국내 부가세 별도 견적서는 문서 숫자를 그대로 적고 '부가세별도여부'를 '별도'로 표시하라.\n"
+        "- 납기, 선금/선급금, 금액변동(환율·운송·설치비 별도·재시험 추가비용), 영문 약관, A/S, 취소불가 등 계약 전 알아야 할 모든 특이사항을 한국어로 요약해 '계약특이사항_목록'에, 원문은 '비고_원문'에 담아라.\n"
         "{\n"
         '  "비교견적리스트": [ {"업체명": "A업체", "사업자번호": "123-45-67890", "제출금액": 10000} ],\n'
         '  "최저가판단과정": "가장 금액이 낮은 업체를 최종 선정한 과정 요약",\n'
-        '  "수신자명확인": "모든 견적서 수신자가 \'세종대학교 산학협력단\' 명의가 맞으면 \'예\', 아니면 사유",\n'
-        '  "발행일자": "최저가 견적서 발행일자 (YYYY-MM-DD)",\n'
+        '  "수신자명확인": "모든 견적서 수신자가 \'세종대학교 산학협력단\'(영문 IACF 포함) 명의가 맞으면 \'예\', 아니면 사유",\n'
+        '  "발행일자": "최저가 견적서 발행일자 (YYYY-MM-DD, Revision 있으면 최신일)",\n'
         '  "유효기간문구": "상단/하단 비고 포함 유효기간 문구 원문 그대로 (없으면 빈칸)",\n'
         '  "만료일자": "명시된 만료일이 있으면 YYYY-MM-DD, 없으면 빈칸",\n'
+        '  "통화": "KRW | USD | EUR | JPY 등 ISO 코드",\n'
+        '  "해외업체여부": "예 | 아니오",\n'
         '  "부가세별도여부": "포함 | 별도 | 면세/영세 | 미기재",\n'
         '  "공급가액": 0,\n'
         '  "부가세": 0,\n'
@@ -304,13 +308,23 @@ def analyze_folder_documents(folder_path):
                 data["만료일자"] = exp_info["expiry_date"]
                 if exp_info.get("source_text"):
                     data["유효기간문구"] = exp_info["source_text"]
+                q_cur = normalize_currency_code(data.get("통화") or "KRW")
+                q_overseas = (
+                    data.get("해외업체여부") is True
+                    or str(data.get("해외업체여부") or "").strip().lower() in ("예", "true", "y", "yes")
+                    or q_cur != "KRW"
+                )
                 vat_info = resolve_quote_vat_and_total(
                     supply=data.get("공급가액", 0),
                     vat=data.get("부가세", 0),
                     total=data.get("총금액", 0),
                     vat_status_str=data.get("부가세별도여부", ""),
                     notes_text=notes_blob,
+                    currency=q_cur,
+                    is_overseas=q_overseas,
                 )
+                data["통화"] = vat_info["currency"]
+                data["해외업체여부"] = vat_info["is_overseas"]
                 data["부가세별도여부"] = vat_info["vat_status"]
                 data["표기총금액"] = vat_info["stated_total"]
                 data["부가세자동가산여부"] = vat_info["vat_added"]
@@ -344,12 +358,12 @@ def create_notion_summary(ai_data, erp_info):
     biz_no = ai_data.get('사업자번호', '-') if ai_data else '-'
     amount = ai_data.get('총금액', 0) if ai_data else 0
     
-    lines.append(f"- **최저가 선정업체:** **{vendor}** (사업자번호: {biz_no})")
-    try:
-        amt_str = f"{int(amount):,}원"
-    except:
-        amt_str = f"{amount}원"
-    lines.append(f"- **최종 견적 총액:** {amt_str} (VAT 포함)")
+    cur = normalize_currency_code(ai_data.get('통화', 'KRW')) if ai_data else 'KRW'
+    is_os = bool(ai_data.get('해외업체여부') or cur != 'KRW') if ai_data else False
+    lines.append(f"- **최저가 선정업체:** **{vendor}** (사업자번호: {biz_no if not is_os else '해외업체'})")
+    amt_str = format_quote_amount(amount, cur)
+    vat_suffix = " (해외 외화)" if is_os else " (VAT 포함)"
+    lines.append(f"- **최종 견적 총액:** {amt_str}{vat_suffix}")
     
     if ai_data:
         lines.append(f"- **업체 담당자:** {ai_data.get('담당자', '-')} ({ai_data.get('연락처', '-')}, {ai_data.get('이메일', '-')})")

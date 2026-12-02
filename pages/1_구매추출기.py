@@ -48,6 +48,7 @@ from shared_rules import (
     resolve_request_total_amount,
     is_valid_business_number,
     repair_business_number_ocr,
+    classify_sejong_iacf_recipient,
     is_sejong_iacf_recipient,
     parse_gemini_api_keys,
     normalize_req_no as _shared_normalize_req_no,
@@ -59,6 +60,9 @@ from shared_rules import (
     evaluate_split_procurement_risk as _shared_evaluate_split_procurement_risk,
     parse_flexible_date as _shared_parse_flexible_date,
     compute_quote_expiry as _shared_compute_quote_expiry,
+    normalize_currency_code as _shared_normalize_currency_code,
+    parse_decimal_amount as _shared_parse_decimal_amount,
+    format_quote_amount as _shared_format_quote_amount,
     resolve_quote_vat_and_total as _shared_resolve_quote_vat_and_total,
     analyze_quote_contract_caveats as _shared_analyze_quote_contract_caveats,
 )
@@ -1350,9 +1354,9 @@ def generate_opinion(req_type, contract_type, amount, item_list, raw_finance_tex
 # ==========================================
 class _AIQuoteItem(BaseModel):
     품명: str
-    수량: int
-    단가: int
-    금액: int
+    수량: float
+    단가: float
+    금액: float
 
 
 class _AIQuoteDoc(BaseModel):
@@ -1365,15 +1369,17 @@ class _AIQuoteDoc(BaseModel):
     수신자: str
     발행일자: str
     유효기간문구: str
+    통화: str
+    해외업체여부: str
     부가세별도여부: str
     납기조건: str
     결제조건: str
     금액변동조건: str
     계약특이사항_목록: List[str]
     비고_원문: str
-    공급가액: int
-    부가세: int
-    총금액: int
+    공급가액: float
+    부가세: float
+    총금액: float
     품목리스트: List[_AIQuoteItem]
 
 
@@ -1473,19 +1479,29 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             basis = _format_expiry_basis(exp_info)
             if basis:
                 flat["유효기간근거"] = basis
-        if flat.get("부가세별도여부") or notes_blob:
+        if flat.get("부가세별도여부") or flat.get("통화") or flat.get("해외업체여부") or notes_blob:
+            flat_cur = _shared_normalize_currency_code(flat.get("통화") or "KRW")
+            flat_overseas = (
+                str(flat.get("해외업체여부", "")).strip() in ("예", "true", "True", "Y", "yes")
+                or flat.get("해외업체여부") is True
+                or flat_cur != "KRW"
+            )
             vat_info = _shared_resolve_quote_vat_and_total(
                 supply=flat.get("공급가액", 0),
                 vat=flat.get("부가세", 0),
                 total=flat.get("총금액", 0),
                 vat_status_str=flat.get("부가세별도여부", ""),
                 notes_text=notes_blob,
+                currency=flat_cur,
+                is_overseas=flat_overseas,
             )
+            flat["통화"] = vat_info["currency"]
+            flat["해외업체여부"] = vat_info["is_overseas"]
             flat["부가세별도여부"] = vat_info["vat_status"]
             flat["표기총금액"] = vat_info["stated_total"]
             flat["부가세자동가산여부"] = vat_info["vat_added"]
             flat["가산부가세액"] = vat_info["added_vat_amt"]
-            if vat_info["vat_added"] and vat_info["final_total"] > 0:
+            if (vat_info["vat_added"] or vat_info["is_overseas"]) and vat_info["final_total"] > 0:
                 flat["총금액"] = vat_info["final_total"]
         return flat
 
@@ -1502,16 +1518,32 @@ def _normalize_ai_extraction(raw_data, model_name=""):
     for q in raw_quotes:
         if not isinstance(q, dict):
             continue
+
+        q_cur = _shared_normalize_currency_code(q.get("통화") or "KRW")
+        raw_overseas_flag = q.get("해외업체여부")
+        q_is_overseas = (
+            raw_overseas_flag is True
+            or str(raw_overseas_flag or "").strip().lower() in ("예", "true", "y", "yes")
+            or q_cur != "KRW"
+        )
+
         q_items = []
-        item_sum = 0
+        item_sum = 0.0
         for itm in (q.get("품목리스트") or []):
             if not isinstance(itm, dict):
                 continue
-            qty = safe_int(itm.get("수량", 0))
-            up = safe_int(itm.get("단가", 0))
-            amt = safe_int(itm.get("금액", 0))
-            if amt == 0 and qty > 0 and up > 0:
-                amt = qty * up
+            raw_qty = _shared_parse_decimal_amount(itm.get("수량", 0))
+            qty = int(raw_qty) if raw_qty == int(raw_qty) else raw_qty
+            if q_is_overseas:
+                up = round(_shared_parse_decimal_amount(itm.get("단가", 0)), 2)
+                amt = round(_shared_parse_decimal_amount(itm.get("금액", 0)), 2)
+                if amt == 0 and raw_qty > 0 and up > 0:
+                    amt = round(raw_qty * up, 2)
+            else:
+                up = safe_int(itm.get("단가", 0))
+                amt = safe_int(itm.get("금액", 0))
+                if amt == 0 and raw_qty > 0 and up > 0:
+                    amt = int(round(raw_qty * up))
             item_sum += amt
             q_items.append({
                 "품명": str(itm.get("품명") or "").strip(),
@@ -1520,9 +1552,9 @@ def _normalize_ai_extraction(raw_data, model_name=""):
                 "금액": amt,
             })
 
-        supply = safe_int(q.get("공급가액", 0))
-        vat = safe_int(q.get("부가세", 0))
-        total = safe_int(q.get("총금액", 0))
+        supply = _shared_parse_decimal_amount(q.get("공급가액", 0)) if q_is_overseas else safe_int(q.get("공급가액", 0))
+        vat = _shared_parse_decimal_amount(q.get("부가세", 0)) if q_is_overseas else safe_int(q.get("부가세", 0))
+        total = _shared_parse_decimal_amount(q.get("총금액", 0)) if q_is_overseas else safe_int(q.get("총금액", 0))
 
         q_caveats = q.get("계약특이사항_목록") or []
         if isinstance(q_caveats, str):
@@ -1536,7 +1568,7 @@ def _normalize_ai_extraction(raw_data, model_name=""):
 
         notes_blob = "\n".join([q_price_risk, q_delivery, q_payment, *q_caveats, q_notes_raw]).strip()
 
-        # 부가세 별도/누락 여부 판별 및 VAT 포함 기준 최종 계약요청액 산출
+        # 부가세 별도/누락 여부 판별 및 최종 계약요청액 산출 (해외 외화 견적은 소수점 원형 보존)
         vat_info = _shared_resolve_quote_vat_and_total(
             supply=supply,
             vat=vat,
@@ -1544,6 +1576,8 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             vat_status_str=q_vat_status_raw,
             notes_text=notes_blob,
             item_sum=item_sum,
+            currency=q_cur,
+            is_overseas=q_is_overseas,
         )
 
         # 유효기간 계산 (상단 유효기간문구 + 하단 비고 원문 이중 안전망)
@@ -1567,6 +1601,8 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             "유효기간문구": exp_info.get("source_text") or q_validity_raw,
             "만료일자": exp_info.get("expiry_date") or "무기한",
             "유효기간근거": _format_expiry_basis(exp_info),
+            "통화": vat_info["currency"],
+            "해외업체여부": vat_info["is_overseas"],
             "공급가액": supply,
             "부가세": vat,
             "표기총금액": vat_info["stated_total"],
@@ -1591,6 +1627,8 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             "업체명": q["업체명"],
             "사업자번호": q["사업자번호"],
             "제출금액": q["제출금액"],
+            "통화": q["통화"],
+            "해외업체여부": q["해외업체여부"],
             "부가세별도여부": q["부가세별도여부"],
             "부가세자동가산여부": q["부가세자동가산여부"],
         }
@@ -1604,6 +1642,7 @@ def _normalize_ai_extraction(raw_data, model_name=""):
             "만료일자": q["만료일자"],
             "유효기간근거": q["유효기간근거"],
             "제출금액": q["제출금액"],
+            "통화": q["통화"],
             "최저가여부": (q is lowest),
         }
         for q in quotes
@@ -1612,31 +1651,44 @@ def _normalize_ai_extraction(raw_data, model_name=""):
     if len(quotes) >= 2 and lowest:
         def _fmt_q_price(q):
             tag = " [VAT가산]" if q["부가세자동가산여부"] else ""
-            return f"{q['업체명']}({q['제출금액']:,}원{tag})"
+            return f"{q['업체명']}({_shared_format_quote_amount(q['제출금액'], q['통화'])}{tag})"
         comp_desc = ", ".join([_fmt_q_price(q) for q in quotes])
-        lowest_reason = f"{comp_desc} 중 부가세 포함 최종 금액이 가장 낮은 {lowest['업체명']}({lowest['제출금액']:,}원) 선정"
+        lowest_reason = f"{comp_desc} 중 최종 금액이 가장 낮은 {lowest['업체명']}({_shared_format_quote_amount(lowest['제출금액'], lowest['통화'])}) 선정"
     elif lowest:
-        tag = " [VAT 10% 자동가산]" if lowest.get("부가세자동가산여부") else ""
-        lowest_reason = f"단일견적: {lowest['업체명']}({lowest['제출금액']:,}원{tag})"
+        tag = " [VAT 10% 자동가산]" if lowest.get("부가세자동가산여부") else (" [해외 외화]" if lowest.get("해외업체여부") else "")
+        lowest_reason = f"단일견적: {lowest['업체명']}({_shared_format_quote_amount(lowest['제출금액'], lowest['통화'])}{tag})"
     else:
         lowest_reason = "견적서 미검출"
 
-    # 2. 수신자명 확인 (모든 견적서에 세종대학교 산학협력단 명의 포함 여부 - 영문 IACF 포함)
+    # 2. 수신자명 확인 (정상 통과 / 단순 오기 육안확인 / 명확한 누락·오류 반려 3단계 분리)
+    typo_recvs = []
     if not quotes:
         recv_check = "미검출"
     else:
         bad_recvs = []
         for q in quotes:
-            if not is_sejong_iacf_recipient(q["수신자"]):
-                bad_recvs.append(f"{q['업체명'] or '견적서'}: '{q['수신자'] or '미기재'}'")
-        recv_check = "예" if not bad_recvs else f"아니오({', '.join(bad_recvs)})"
+            cls = classify_sejong_iacf_recipient(q["수신자"])
+            label = f"{q['업체명'] or '견적서'}: '{q['수신자'] or '미기재'}'"
+            if cls == "reject":
+                bad_recvs.append(label)
+            elif cls == "typo":
+                typo_recvs.append(label)
+        if bad_recvs:
+            recv_check = f"아니오({', '.join(bad_recvs)})"
+        elif typo_recvs:
+            recv_check = f"확인필요(단순 오기 의심 - {', '.join(typo_recvs)})"
+        else:
+            recv_check = "예"
 
     # 3. 최저가 견적서 유효기간 만료일자 및 근거
     exp_date_str = lowest.get("만료일자", "무기한") if lowest else "무기한"
     exp_basis_str = lowest.get("유효기간근거", "") if lowest else ""
 
-    # 4. 사업자등록증 ↔ 최저가 견적서 일치 검증
-    if not reg_biz and not reg_name:
+    # 4. 사업자등록증 ↔ 최저가 견적서 일치 검증 (해외업체는 국내 사업자등록증 대조 생략)
+    lowest_overseas = bool(lowest.get("해외업체여부", False)) if lowest else False
+    if lowest_overseas and not reg_biz and not reg_name:
+        biz_match_str = "해당없음(해외업체)"
+    elif not reg_biz and not reg_name:
         biz_match_str = "확인불가(사업자등록증 미검출)"
     elif not lowest:
         biz_match_str = "확인불가(견적서 미검출)"
@@ -1692,12 +1744,15 @@ def _normalize_ai_extraction(raw_data, model_name=""):
         "비교견적_유효기간목록": comp_expiry_list,
         "최저가판단과정": lowest_reason,
         "수신자명확인": recv_check,
+        "수신자_단순오기목록": typo_recvs,
         "발행일자": lowest.get("발행일자", "") if lowest else "",
         "유효기간문구": lowest.get("유효기간문구", "") if lowest else "",
         "유효기간근거": exp_basis_str,
         "만료일자": exp_date_str,
         "동일규격확인": spec_check,
         "사업자일치여부": biz_match_str,
+        "통화": lowest.get("통화", "KRW") if lowest else "KRW",
+        "해외업체여부": lowest_overseas,
         "공급가액": lowest.get("공급가액", 0) if lowest else 0,
         "부가세": lowest.get("부가세", 0) if lowest else 0,
         "표기총금액": lowest.get("표기총금액", 0) if lowest else 0,
@@ -1726,31 +1781,35 @@ def run_ai_analysis(files, req_type):
     contents = [
         f"🚨 [기준일] 오늘 날짜는 {today_str}입니다.\n",
         f"{extra_instruction}",
-        """아래 지침에 따라 첨부된 문서 전체(상단 표뿐 아니라 하단 비고·특이사항·각주·작은 글씨 안내문까지 빠짐없이)를 읽고, 원본 사실을 정확히 추출해 지정된 JSON 스키마로 응답해.
+        """아래 지침에 따라 첨부된 문서 전체(국내 서류뿐 아니라 해외 영문 견적서·상단 표·로고·서명란·하단 비고·영문 Terms & Conditions·작은 글씨 안내문까지 빠짐없이)를 읽고, 원본 사실을 정확히 추출해 지정된 JSON 스키마로 응답해.
 
-■ [문서 자동 판별 및 추출 원칙 (파일명 무관)]:
-1. 첨부 파일명이 'ㅅㄷ', 'ㅌㅅ', '1', '스캔' 등 임의의 이름이더라도, 파일 본문의 양식/텍스트를 직접 보고 문서 역할을 구분할 것:
-   - [사업자등록증]: 국세청 양식, '등록번호', '법인명(상호)', '대표자', '개업연월일', '사업장소재지' 등이 적힌 서식.
+■ [문서 자동 판별 및 추출 원칙 (파일명·언어 무관)]:
+1. 첨부 파일명이 'ㅅㄷ', 'ㅌㅅ', '1', '스캔' 등 임의의 이름이거나 영문 서식이더라도, 파일 본문의 양식/텍스트를 직접 보고 문서 역할을 구분할 것:
+   - [사업자등록증]: 국세청 양식, '등록번호', '법인명(상호)', '대표자', '개업연월일', '사업장소재지' 등이 적힌 서식. (해외업체 건은 없을 수 있으므로 없으면 빈 문자열 "")
    - [통장사본]: 은행명, 예금주, 계좌번호가 적힌 통장 이미지/사본. (1개 PDF 내 여러 페이지에 사업자등록증과 통장사본이 함께 있는 경우 각 페이지를 개별 판별)
-   - [견적서/비교견적서]: 공급자 정보, 품목, 단가, 공급가액, 세액, 총금액이 적힌 견적 문서. 모든 견적서를 빠짐없이 '견적서목록'에 각각 분리하여 담을 것.
+   - [견적서/비교견적서 (국내·해외 모두 포함)]: 국문 견적서뿐 아니라 영문 QUOTATION, PROFORMA INVOICE, ESTIMATE, PRICE QUOTE도 모두 '견적서목록'에 빠짐없이 분리하여 담을 것.
    - [기안문/품의서/결재문서]: 대학/기관 내부 기안문, 시행일자, 결재선 등이 있는 문서는 내부 행정서류이므로 견적서목록에서 제외할 것.
 
-2. [핵심 추출 규칙]:
+2. [핵심 추출 규칙 (국내 + 해외 견적서 공통)]:
    - 사업자등록증/통장사본이 발견되면 견적서와 무관하게 해당 서류 본문의 정보(상호, 사업자번호, 대표자명, 예금주, 계좌번호, 은행명)를 그대로 추출할 것.
    - 통장사본_예금주에 상호와 대표자 성명이 함께 기재된 경우(예: '대신과학상사 정지섭', '최지운(아이맥스)') 누락 없이 모두 기재할 것.
-   - 각 견적서의 '담당자/연락처/이메일'은 반드시 공급자(업체) 측 정보만 추출하고, 수신자/참조인 측(세종대학교·sejong.ac.kr 등) 연락처·이메일은 절대 넣지 말 것.
-   - '발행일자': 견적서 작성일/발행일을 YYYY-MM-DD 형식으로 기재.
-   - '유효기간문구': 상단에 '유효기간' 칸이 따로 없더라도, **문서 하단 비고·특이사항·안내문까지 전체를 훑어** 유효기간 관련 문장(예: '본 견적서는 발행일로부터 15일간 유효합니다', '견적일로부터 2주', '금일로부터 30일 이내', '당월 말일까지', 'Valid for 30 days')을 **임의 계산하지 말고 원문 그대로** 옮겨 적을 것 (문서 전체 어디에도 유효기간 언급이 없을 때만 빈 문자열 "").
-   - '부가세별도여부' 및 금액('공급가액', '부가세', '총금액'):
-     · 문서에 적힌 숫자 그대로 정수로 기재할 것.
-     · 합계란이나 하단 비고에 '부가세 별도 / VAT 별도 / VAT Excluded / 세액 미포함'이 적혀 있으면 '부가세별도여부'를 반드시 '별도'로 기재할 것 (부가세가 합산돼 있거나 '부가세 포함'이면 '포함', '면세/영세율'이면 '면세/영세', 표기가 전혀 없으면 '미기재').
-     · 부가세 별도 견적서라 세액이 안 적혀 있으면 억지로 10%를 더하지 말고 문서 숫자를 그대로 적은 뒤 '부가세별도여부'를 '별도'로 표시할 것(시스템이 자동 환산함).
-   - '납기조건': 납품기한, 제작·수입 소요기간, 설치 일정 등 납기 관련 문구를 원문 의미 그대로 기재 (없으면 "").
-   - '결제조건': 선금/선급금/계약금/착수금/중도금/선입금 요구, 카드결제 불가, 세금계산서 발행 및 입금 기한 등 결제·대금 조건을 기재 (없으면 "").
-   - '금액변동조건': 환율 변동 시 재견적, 싯가/시세 변동, 운송비·배송비·설치비·하차비·관세·통관비·출장비 별도, 현장 여건에 따른 추가비용 발생 등 **최종 계약금액이 변동될 소지가 있는 조건**을 모두 기재 (없으면 "").
-   - '계약특이사항_목록' & '비고_원문' (개방형 추출 — 아래 예시에 한정하지 말 것!):
-     · 위 항목 외에도 계약 체결·금액 확정·납품·설치·검수·A/S·하자보수·주문제작 취소/반품 불가·위약금·발주처 사전 준비사항(전원/배관/공간 등)·SW 라이선스 기간·정품/독점공급 조건 등 **구매 계약 담당자가 계약 전에 반드시 알아야 할 특이사항은 예시에 없더라도 빠짐없이** '계약특이사항_목록'에 항목별로 정리할 것.
-     · 견적서 하단의 비고·특이사항·참고사항·안내문 텍스트 원문 전체를 '비고_원문'에 생략 없이 그대로 담을 것.
+   - '업체명': 국내 견적서 '상호'뿐 아니라, 해외 견적서에 별도 상호 라벨이 없더라도 **회사 로고·상단 헤더·Shipping Address·하단 서명란**에서 공급사 회사명을 정확히 추출할 것 (예: 'Reaction Biology Corp.').
+   - '담당자/연락처/이메일': 반드시 **공급자(업체) 측** 정보만 추출할 것 (영문 견적서의 'Issued By', 'Prepared By', 'Quoted By', 'Authorized Signature', 상단 Tel/Email 등). 수신자/교수님 측('TO:', 'Bill To:', 세종대학교·sejong.ac.kr 등) 이름·연락처·이메일은 절대 넣지 말 것.
+   - '수신자': '수신', 'TO:', 'Bill To:', 'Customer:' 칸에 적힌 **기관명 전체**(예: '세종대학교 산학협력단', 'Sejong University Industry-Academy Cooperation Foundation')를 누락 없이 원문 그대로 추출할 것 (사람 이름만 적고 기관명을 빼먹지 말 것).
+   - '발행일자': 견적서 작성일/발행일을 반드시 YYYY-MM-DD 형식으로 기재 (미국식 MM/DD/YYYY도 변환). **'Revision' / 'Revised Date' 등 수정·개정일이 함께 적혀 있으면 가장 최신 Revision 날짜를 발행일자로 기재할 것.**
+   - '유효기간문구': 상단에 '유효기간(Validity)' 칸이 따로 없더라도, **문서 하단 비고·특이사항·영문 안내문까지 전체를 훑어** 유효기간 관련 문장(예: '본 견적서는 발행일로부터 15일간 유효합니다', '견적일로부터 2주', 'Valid for 30 days', 'Valid until Dec 15, 2026')을 **임의 계산하지 말고 원문 그대로** 옮겨 적을 것 (문서 전체 어디에도 유효기간 언급이 없을 때만 빈 문자열 "").
+   - '통화', '해외업체여부', 금액('공급가액', '부가세', '총금액', '품목리스트'):
+     · 원화 국내 견적서는 '통화': 'KRW', '해외업체여부': '아니오'.
+     · 해외 업체이거나 US $/USD/EUR/JPY/GBP 등 외화 견적서이면 '통화'에 ISO 코드('USD', 'EUR', 'JPY' 등)를 정확히 기재하고 '해외업체여부': '예'로 기재할 것.
+     · 외화 소수점 금액(예: $509.41, $2,547.05)은 반올림·절사하지 말고 **소수점 그대로 숫자**로 기재할 것.
+     · 해외 바이오/분석/용역 견적서에서 수량 열이 '# Compounds', '# Samples', '# Targets', 'Units', 'Hours' 등으로 표기되거나 단계별 할인 단가(10% academic discount 등)가 나열된 경우, **최종 할인 적용 단가**와 **실제 수량**을 정확히 추출할 것.
+     · 국내 원화 견적서에서 합계란이나 하단 비고에 '부가세 별도 / VAT 별도 / VAT Excluded / 세액 미포함'이 적혀 있으면 '부가세별도여부'를 반드시 '별도'로 기재하고, 억지로 10%를 더하지 말고 문서 숫자를 그대로 적을 것(시스템이 자동 환산함). 부가세 포함이면 '포함', 면세/영세율이면 '면세/영세', 해외 외화 견적서이거나 표기가 없으면 '미기재'.
+   - '납기조건': 납품기한, 제작·수입·분석 소요기간(Lead time / Turnaround time / Delivery) 등을 기재 (없으면 "").
+   - '결제조건': 선금/선급금/계약금/착수금/선입금(Prepayment/Upfront), 카드결제 불가, Net 30, 해외송금(Wire Transfer) 조건 등을 기재 (없으면 "").
+   - '금액변동조건': 환율 변동 시 재견적, 싯가 변동, 운송·배송·설치·하차·관세·통관·송금수수료 별도, 재시험/조건 변경 시 신규 견적 및 추가비용 발생(Additional payment / New quotation) 등 **최종 계약금액이 변동될 소지가 있는 조건**을 모두 기재 (없으면 "").
+   - '계약특이사항_목록' & '비고_원문' (개방형 추출 — 국내·해외 모두 빠짐없이!):
+     · 위 항목 외에도 계약 체결·금액 확정·납품·설치·검수·A/S·하자보수·주문제작 취소/반품 불가·발주처 사전 준비사항·SW 라이선스·**영문 Terms & Conditions(공급사 약관 우선 적용 / 발주처 조건 무효 / 재현성 제한 / 재시험 추가비용 / Incoterms 등)**까지 구매 계약 담당자가 계약 전에 반드시 알아야 할 특이사항을 **한국어로 알기 쉽게 요약해** '계약특이사항_목록'에 항목별로 정리할 것.
+     · 견적서 하단의 비고·특이사항·영문 약관 원문 전체를 '비고_원문'에 생략 없이 그대로 담을 것.
    - '동일규격확인': 복수 견적서 간 동일 물품이면 '예', 다르면 '아니오(사유)', 견적서가 1장뿐이면 '단일견적'.
    - '공사확인서유무': '시설공사 확인서' 또는 '장비설치 확인서'가 있으면 '예', 없으면 '아니오', 비슷한 문서가 있으면 '확인요망'.
 """
@@ -3019,14 +3078,16 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 '      "연락처": "공급자 측 연락처",\n'
                 '      "이메일": "공급자 측 이메일 (sejong.ac.kr 제외)",\n'
                 '      "수신자": "견적서에 적힌 수신자 원문 그대로",\n'
-                '      "발행일자": "YYYY-MM-DD",\n'
+                '      "발행일자": "YYYY-MM-DD (Revision/수정일이 있으면 가장 최신 날짜)",\n'
                 '      "유효기간문구": "상단/하단 비고 포함 유효기간 문구 원문 그대로 (없으면 빈칸)",\n'
+                '      "통화": "KRW | USD | EUR | JPY | GBP 등 ISO 통화 코드",\n'
+                '      "해외업체여부": "예 | 아니오",\n'
                 '      "부가세별도여부": "포함 | 별도 | 면세/영세 | 미기재 중 택1",\n'
                 '      "납기조건": "납기·제작·수입 소요기간 원문 (없으면 빈칸)",\n'
                 '      "결제조건": "선금/선급금/계약금/입금조건 등 (없으면 빈칸)",\n'
-                '      "금액변동조건": "환율변동/운송·설치·관세 별도 등 금액 변동 소지 문구 (없으면 빈칸)",\n'
-                '      "계약특이사항_목록": ["A/S, 취소불가, 사전준비사항 등 계약 전 알아야 할 특이사항을 항목별로 정리"],\n'
-                '      "비고_원문": "견적서 하단 비고·특이사항·안내문 원문 전체",\n'
+                '      "금액변동조건": "환율변동/운송·설치·관세 별도/재시험 추가비용 등 금액 변동 소지 문구 (없으면 빈칸)",\n'
+                '      "계약특이사항_목록": ["A/S, 취소불가, 영문 약관(Terms & Conditions) 등 계약 전 알아야 할 특이사항을 한국어로 항목별 정리"],\n'
+                '      "비고_원문": "견적서 하단 비고·특이사항·영문 약관 원문 전체",\n'
                 '      "공급가액": 0,\n'
                 '      "부가세": 0,\n'
                 '      "총금액": 0,\n'
@@ -3143,6 +3204,8 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
             nts_status_res = "⚠️ 사업자번호 미검출 (조회 불가)"
 
             if ai:
+                ai_currency = _shared_normalize_currency_code(ai.get('통화', 'KRW'))
+                is_overseas_ai = bool(ai.get('해외업체여부') or ai_currency != 'KRW')
                 biz_check_list = []
                 
                 main_biz = ai.get('사업자등록증_등록번호') or ai.get('사업자번호', '')
@@ -3150,7 +3213,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 if not is_missing(main_biz):
                     ai['사업자번호'] = format_bizno(main_biz)
                     biz_check_list.append({"name": main_ven, "no": ai['사업자번호']})
-                else:
+                elif not is_overseas_ai:
                     st.warning("⚠️ 최저가 업체의 사업자번호가 감지되지 않았습니다.")
 
                 for q in ai.get('비교견적리스트', []):
@@ -3173,10 +3236,16 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                                 auto_reject_reasons.append(f"국세청 조회 결과: '폐업' 상태인 사업자 포함 - {biz['name']} ({biz['no']})")
                 
                 for q in ai.get('비교견적리스트', []):
-                    if is_missing(q.get('사업자번호', '')):
+                    q_is_os = bool(q.get('해외업체여부') or _shared_normalize_currency_code(q.get('통화', 'KRW')) != 'KRW')
+                    if is_missing(q.get('사업자번호', '')) and not q_is_os:
                         nts_reports.append(f"{q.get('업체명', '비교업체')}: ⚠️ 번호 미기재(조회생략)")
                                 
-                nts_status_res = " / ".join(nts_reports) if nts_reports else "⚠️ 사업자번호 미검출 (전체 조회 불가)"
+                if nts_reports:
+                    nts_status_res = " / ".join(nts_reports)
+                elif is_overseas_ai:
+                    nts_status_res = "🌐 해외업체 (국세청 국내 사업자 조회 대상 외)"
+                else:
+                    nts_status_res = "⚠️ 사업자번호 미검출 (전체 조회 불가)"
                 
                 exp_date_str = str(ai.get('만료일자', '')).strip()
                 exp_basis = str(ai.get('유효기간근거', '')).strip()
@@ -3232,7 +3301,10 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 r_name = ai.get('사업자등록증_대표자명') or ai.get('대표자명', '')
                 b_holder = st.session_state.get("req_acc_holder") or ai.get('통장사본_예금주') or ai.get('예금주', '')
 
-                acc_match_res, acc_reject_reason = verify_account_holder_match(v_name, r_name, b_holder)
+                if is_overseas_ai and is_missing(b_holder):
+                    acc_match_res, acc_reject_reason = "🌐 해외업체 (국내 통장사본 생략 / 해외송금 인보이스 확인)", None
+                else:
+                    acc_match_res, acc_reject_reason = verify_account_holder_match(v_name, r_name, b_holder)
                 if acc_reject_reason:
                     auto_reject_reasons.append(acc_reject_reason)
 
@@ -3247,16 +3319,21 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                         const_res = "\n- **공사서류:** 🚨 **[서류 누락] '시설공사, 장비설치 확인서' 미첨부**"
                         auto_reject_reasons.append("시설공사 또는 장비설치 확인서 미첨부")
 
-                if "아니오" in str(ai.get('수신자명확인', '')):
-                    reason_detail = str(ai.get('수신자명확인', '')).replace('아니오', '').replace('(', '').replace(')', '').strip()
+                recv_val_str = str(ai.get('수신자명확인', ''))
+                recv_typo_alert = ""
+                if "아니오" in recv_val_str:
+                    reason_detail = recv_val_str.replace('아니오', '').replace('(', '').replace(')', '').strip()
                     reject_msg = f"견적서 수신자 명의 누락/오기입 ({reason_detail})" if reason_detail else "견적서 수신자 명의(산학협력단) 누락 또는 오기입"
                     auto_reject_reasons.append(reject_msg)
+                elif "확인필요" in recv_val_str or ai.get('수신자_단순오기목록'):
+                    recv_typo_alert = recv_val_str
 
                 quotes_list = ai.get('비교견적리스트', [])
                 if quotes_list:
                     def _fmt_cmp_q(q):
+                        q_cur = _shared_normalize_currency_code(q.get('통화', ai_currency))
                         v_tag = " [VAT가산]" if q.get('부가세자동가산여부') else ""
-                        return f"{q.get('업체명', '미상')}({safe_int(q.get('제출금액', 0)):,}원{v_tag})"
+                        return f"{q.get('업체명', '미상')}({_shared_format_quote_amount(q.get('제출금액', 0), q_cur)}{v_tag})"
                     q_texts = [_fmt_cmp_q(q) for q in quotes_list]
                     quotes_res = f"\n- **단가비교:** ⚖️ {', '.join(q_texts)}"
                 else:
@@ -3307,6 +3384,12 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 else:
                     st.info(f"#### 🤖 AI 서류 검증 통과\n{report_text}")
 
+                if recv_typo_alert:
+                    st.warning(
+                        f"👀 **[수신자명 단순 오기 육안 확인 알림]** `{recv_typo_alert}`\n\n"
+                        "산학협력단 명의 오타로 보여 자동 반려에는 넣지 않았습니다. 견적서 원본의 수신자명을 눈으로 확인한 뒤 수정 요청 여부를 판단해 주세요."
+                    )
+
                 if caveat_info["has_any"]:
                     with st.container(border=True):
                         st.markdown("##### 📋 견적서 계약 특이사항 · 조건 확인 (납기 / 선금 / 부가세 / 금액변동 등)")
@@ -3327,6 +3410,19 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 added_vat_val = safe_int(ai.get('가산부가세액', 0))
                 if is_missing(ai_amt_raw):
                     st.warning("⚠️ 견적서 금액 미검출 (AI 결과 없음)")
+                elif is_overseas_ai:
+                    fx_val = _shared_parse_decimal_amount(ai_amt_raw)
+                    fx_disp = _shared_format_quote_amount(fx_val, ai_currency)
+                    if fx_val > 0 and total_amt > 0:
+                        implied_fx = total_amt / fx_val
+                        st.info(
+                            f"💱 **[해외 외화 견적 금액 확인]** 견적서 총액: **{fx_disp}** ↔ ERP 원화 요청액: **{total_amt:,}원** "
+                            f"(역산 적용 환율: **약 {implied_fx:,.2f}원/{ai_currency}** — 적용 환율·해외송금수수료 반영 여부를 육안으로 확인하세요.)"
+                        )
+                    elif fx_val > 0:
+                        st.info(f"💱 **[해외 외화 견적 감지]** 견적서 총액: **{fx_disp}**")
+                    else:
+                        st.warning(f"⚠️ 해외 견적 금액 파싱 실패 (원본: {ai_amt_raw}) - 직접 확인하세요.")
                 else:
                     ai_amt = parse_amount(ai_amt_raw)
                     if ai_amt == 0:
@@ -3391,7 +3487,8 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                     with c_itm2:
                         st.markdown(f"**[📄 견적서 추출 품목: {len(ai_items)}건]**")
                         for i, itm in enumerate(ai_items):
-                            st.text(f"{i+1}. {itm.get('품명', '미검출')} | 수량: {itm.get('수량', '')} | 단가: {safe_int(itm.get('단가', 0)):,}")
+                            unit_disp = _shared_format_quote_amount(itm.get('단가', 0), ai_currency) if is_overseas_ai else f"{safe_int(itm.get('단가', 0)):,}"
+                            st.text(f"{i+1}. {itm.get('품명', '미검출')} | 수량: {itm.get('수량', '')} | 단가: {unit_disp}")
 
                     if len(ai_items) == 1 and any(word in str(ai_items[0].get('품명', '')) for word in ['식', '세트', '외', '통합']):
                         st.info(f"⚠️ '1식(세트)' 통합견적입니다. (품명: {ai_items[0].get('품명', '')})")
