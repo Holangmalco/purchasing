@@ -642,7 +642,7 @@ def normalize_db_record(row, raw_obj=None):
     item_list = raw.get("item_list") if isinstance(raw.get("item_list"), list) else []
 
     # 1. 구매요구번호
-    req_val = _first_non_empty(meta, ("구매요구번호", "구매요구 번호", "요구번호"))
+    req_val = _first_non_empty(meta, ("구매요구번호", "구매요구 번호", "구매요청번호", "요구번호"))
     norm_req = normalize_req_no(req_val)
     if not norm_req and req_input:
         norm_req = normalize_req_no(extract_req_no(req_input))
@@ -661,7 +661,7 @@ def normalize_db_record(row, raw_obj=None):
         meta["과제번호"] = pno_val
 
     # 3. 업체명
-    ven_val = str(_first_non_empty(meta, ("업체명", "업체 명", "상호", "상호명", "협력사", "공급자"))).strip()
+    ven_val = str(_first_non_empty(meta, ("업체명", "업체 명", "협력사명", "상호", "상호명", "협력사", "공급자"))).strip()
     if _is_placeholder_text(ven_val) and ai_res:
         ven_val = str(ai_res.get("사업자등록증_상호명") or ai_res.get("업체명") or "").strip()
     if ven_val:
@@ -674,17 +674,23 @@ def normalize_db_record(row, raw_obj=None):
     if biz_val:
         meta["사업자번호"] = biz_val
 
-    # 5. 구매요청액
+    # 5. 구매요청액 / 계약금액
     amt_raw = _first_non_empty(meta, ("구매요청액", "구매요청 금액", "요청금액", "총금액", "금액"))
     amt_int = parse_krw_amount(amt_raw)
     if amt_int == 0 and raw:
         amt_int = resolve_request_total_amount(req_input, fin_input, item_list)
         if amt_int == 0 and ai_res:
             amt_int = parse_krw_amount(ai_res.get("총금액", 0))
+    contract_amt_raw = _first_non_empty(meta, ("계약금액", "확정계약금액"))
+    contract_amt_int = parse_krw_amount(contract_amt_raw)
+    if contract_amt_int > 0:
+        meta["계약금액"] = f"{contract_amt_int:,}원"
     if amt_raw not in (None, "") and parse_krw_amount(amt_raw) > 0:
         meta["구매요청액"] = str(amt_raw).strip()
     elif amt_int > 0:
         meta["구매요청액"] = f"{amt_int:,}원"
+    elif contract_amt_int > 0:
+        meta["구매요청액"] = f"{contract_amt_int:,}원"
 
     # 6. 요청분석일자
     date_val = _first_non_empty(
@@ -704,6 +710,31 @@ def normalize_db_record(row, raw_obj=None):
     if remarks_val:
         meta["비고사항"] = remarks_val
         meta["물품비고"] = remarks_val
+
+    # 8. 노션 동기화 확장 필드 정규화 (계약번호, 계약금액(해외), 발주요청일, 계약기한, 결의완료일, 업무단계, 노션비고)
+    cno_raw = _first_non_empty(meta, ("계약번호", "계약 번호"))
+    if cno_raw not in (None, ""):
+        cno_norm = normalize_req_no(cno_raw) or re.sub(r"\.0+$", "", str(cno_raw).strip())
+        if cno_norm:
+            meta["계약번호"] = cno_norm
+
+    fx_amt_raw = str(_first_non_empty(meta, ("계약금액(해외)", "해외계약금액"))).strip()
+    if fx_amt_raw and not _is_placeholder_text(fx_amt_raw):
+        meta["계약금액(해외)"] = fx_amt_raw
+
+    for d_key in ("발주요청일", "계약기한", "결의완료일"):
+        d_raw = meta.get(d_key)
+        if d_raw not in (None, ""):
+            d_parsed = parse_record_kst_date(d_raw)
+            meta[d_key] = d_parsed.strftime("%Y-%m-%d") if d_parsed else str(d_raw).strip()
+
+    stage_val = str(_first_non_empty(meta, ("업무단계", "진행단계"))).strip()
+    if stage_val:
+        meta["업무단계"] = stage_val
+
+    notion_note = str(_first_non_empty(meta, ("노션비고", "노션하단비고", "노션본문비고"))).strip()
+    if notion_note:
+        meta["노션비고"] = notion_note
 
     return meta
 
@@ -834,6 +865,9 @@ def evaluate_split_procurement_risk(
     matches_2m_only = []
 
     for r_req, r in deduped.items():
+        if "취소" in str(r.get("업무단계", "")):
+            continue
+
         clean_r_pno = normalize_project_no(r.get("과제번호", ""))
         if not clean_r_pno or clean_r_pno != clean_curr_pno:
             continue
@@ -841,9 +875,17 @@ def evaluate_split_procurement_risk(
         if not is_same_vendor_record(vendor_name, vendor_biz, r.get("업체명", ""), r.get("사업자번호", "")):
             continue
 
-        # 요청분석일자(분석일)를 최우선 기준으로 사용하고, 누락된 과거 행만 구매요구번호 날짜로 폴백
+        # 기준일 우선순위: 결의완료일 -> 계약번호 날짜 -> 요청분석일자(분석일) -> 구매요구번호 날짜(폴백)
+        r_contract_date = parse_record_kst_date(r.get("결의완료일", ""))
+        r_cno_date = extract_date_from_req_no(r.get("계약번호", "")) if r.get("계약번호") else None
         r_analyzed_date = parse_record_kst_date(r.get("요청분석일자", ""))
-        if r_analyzed_date is not None:
+        if r_contract_date is not None:
+            r_date = r_contract_date
+            date_source = "contract_date"
+        elif r_cno_date is not None:
+            r_date = r_cno_date
+            date_source = "contract_no"
+        elif r_analyzed_date is not None:
             r_date = r_analyzed_date
             date_source = "analyzed_at"
         else:
@@ -859,7 +901,7 @@ def evaluate_split_procurement_risk(
             continue
 
         tier = "1m" if diff_days <= window_days else "2m"
-        amt_num = parse_krw_amount(r.get("구매요청액", 0))
+        amt_num = parse_krw_amount(r.get("계약금액", 0)) or parse_krw_amount(r.get("구매요청액", 0))
         entry = {
             "req_no": r_req,
             "date": r_date.strftime("%Y-%m-%d"),
@@ -869,6 +911,7 @@ def evaluate_split_procurement_risk(
             "amt": amt_num,
             "ven": str(r.get("업체명", "")).strip(),
             "biz": str(r.get("사업자번호", "")).strip(),
+            "contract_no": str(r.get("계약번호", "")).strip(),
         }
         if tier == "1m":
             matches_1m.append(entry)

@@ -733,11 +733,18 @@ def get_cache_list():
                 "구매요구번호": req_no,
                 "과제번호": norm_meta.get("과제번호", ""),
                 "구매요청액": norm_meta.get("구매요청액", ""),
+                "계약번호": norm_meta.get("계약번호", ""),
+                "계약금액": norm_meta.get("계약금액", ""),
+                "계약금액(해외)": norm_meta.get("계약금액(해외)", ""),
+                "발주요청일": norm_meta.get("발주요청일", ""),
+                "계약기한": norm_meta.get("계약기한", ""),
+                "업무단계": norm_meta.get("업무단계", ""),
                 "연구책임자정보": norm_meta.get("연구책임자정보", ""),
                 "물품담당자": norm_meta.get("물품담당자", ""),
                 "업체명": norm_meta.get("업체명", ""),
                 "업체담당자정보": norm_meta.get("업체담당자정보", ""),
                 "비고사항": norm_meta.get("비고사항", ""),
+                "노션비고": norm_meta.get("노션비고", ""),
             }
             if req_no in result_map:
                 _, prev_raw, prev_meta = result_map[req_no]
@@ -746,7 +753,9 @@ def get_cache_list():
                     if mv not in (None, ""):
                         merged_meta[mk] = mv
                 merged_raw = raw_obj or prev_raw
-                result_map[req_no] = (item_record, merged_raw, merged_meta)
+                merged_item = {k: merged_meta.get(k, item_record.get(k, "")) for k in item_record}
+                merged_item["구매요구번호"] = req_no
+                result_map[req_no] = (merged_item, merged_raw, merged_meta)
             else:
                 result_map[req_no] = (item_record, raw_obj, norm_meta)
 
@@ -763,11 +772,18 @@ def get_cache_list():
                 "구매요구번호": meta.get("구매요구번호", req_no),
                 "과제번호": meta.get("과제번호", ""),
                 "구매요청액": meta.get("구매요청액", ""),
+                "계약번호": meta.get("계약번호", ""),
+                "계약금액": meta.get("계약금액", ""),
+                "계약금액(해외)": meta.get("계약금액(해외)", ""),
+                "발주요청일": meta.get("발주요청일", ""),
+                "계약기한": meta.get("계약기한", ""),
+                "업무단계": meta.get("업무단계", ""),
                 "연구책임자정보": meta.get("연구책임자정보", ""),
                 "물품담당자": meta.get("물품담당자", ""),
                 "업체명": meta.get("업체명", ""),
                 "업체담당자정보": meta.get("업체담당자정보", ""),
                 "비고사항": meta.get("비고사항", ""),
+                "노션비고": meta.get("노션비고", ""),
             }, raw, meta)
         else:
             existing_item, existing_raw, existing_row = result_map[req_no]
@@ -776,6 +792,8 @@ def get_cache_list():
             for mk, mv in meta.items():
                 if mv not in (None, "") and not existing_row.get(mk):
                     existing_row[mk] = mv
+                    if mk in existing_item and not existing_item[mk]:
+                        existing_item[mk] = mv
             result_map[req_no] = (existing_item, existing_raw, existing_row)
 
     # 3. 로컬 파일에 동기화 상태 캐싱 (가능한 환경에서만)
@@ -3695,10 +3713,17 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 lines = []
                 for m in rows:
                     tier_badge = "🔴 `1개월 이내 · 결재의견 반영`" if m.get("window") == "1m" else "🟠 `1~2개월 이내 · 경고 알람`"
-                    date_lbl = "분석일" if m.get("date_source", "analyzed_at") == "analyzed_at" else "요구일(폴백)"
+                    src = m.get("date_source", "analyzed_at")
+                    if src in ("contract_date", "contract_no"):
+                        date_lbl = "계약일"
+                    elif src == "analyzed_at":
+                        date_lbl = "분석일"
+                    else:
+                        date_lbl = "요구일(폴백)"
+                    cno_tag = f" | 계약번호 `{m['contract_no']}`" if m.get("contract_no") else ""
                     diff_txt = _fmt_days_diff(m.get("days_diff", 0))
                     lines.append(
-                        f"  - {tier_badge} `{m['req_no']}` | {date_lbl} `{m['date']}` ({diff_txt}) | {m.get('ven') or curr_ven} | **`{m['amt']:,}원`**"
+                        f"  - {tier_badge} `{m['req_no']}`{cno_tag} | {date_lbl} `{m['date']}` ({diff_txt}) | {m.get('ven') or curr_ven} | **`{m['amt']:,}원`**"
                     )
                 return "\n".join(lines)
 
@@ -4543,6 +4568,9 @@ elif menu in [m_his, "🕒 분석내역 불러오기", "분석내역 불러오�
                         rem_val = _clean_cell(row.get("비고사항", ""))
                         meta_ref["비고사항"] = rem_val
                         meta_ref["물품비고"] = rem_val
+                    for extra_col in ("계약번호", "계약금액", "계약금액(해외)", "발주요청일", "계약기한", "업무단계", "노션비고"):
+                        if extra_col in row:
+                            meta_ref[extra_col] = _clean_cell(row.get(extra_col, ""))
 
                     # 수정한 행만 구글 시트에 즉시 반영
                     if changed and GSHEETS_URL:

@@ -534,5 +534,51 @@ def test_split_procurement_two_month_alert_vs_one_month_opinion_by_analyzed_date
     assert res_fallback["combined_total_2m"] == 9_000_000
 
 
+def test_split_procurement_uses_notion_contract_date_amount_and_skips_cancelled():
+    today = datetime.date(2026, 12, 10)
+    records = [
+        # 1) 노션 동기화 건: 분석일은 11/5(35일 전 -> 1~2m)이지만 실제 계약일(결의완료일)은 11/20(20일 전 -> 1m!) + 확정 계약금액 우선!
+        {
+            "구매요구번호": "202611010001",
+            "과제번호": "2026-0700-01",
+            "업체명": "(주)노션테스트",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "15,000,000원",
+            "계약번호": "20261120003",
+            "계약금액": "14,000,000원",
+            "결의완료일": "2026-11-20",
+            "요청분석일자": "2026-11-05 09:00:00",
+            "업무단계": "발주/계약",
+        },
+        # 2) 구매취소 건: 1개월 이내지만 취소된 건이므로 분할발주 합산에서 자동 제외!
+        {
+            "구매요구번호": "202612010002",
+            "과제번호": "2026-0700-01",
+            "업체명": "(주)노션테스트",
+            "사업자번호": "214-86-85034",
+            "구매요청액": "12,000,000원",
+            "요청분석일자": "2026-12-01 09:00:00",
+            "업무단계": "구매취소, 아카이브",
+        },
+    ]
+    res = evaluate_split_procurement_risk(
+        records=records,
+        project_no="2026-0700-01",
+        vendor_name="(주)노션테스트",
+        vendor_biz="214-86-85034",
+        current_req_no="202612100001",
+        current_amt=9_000_000,
+        today=today,
+    )
+    # 취소건(12M)은 제외, 노션 계약건(14M) + 현재건(9M) = 23M (>22M -> 반려!)
+    assert [m["req_no"] for m in res["matches"]] == ["202611010001"]
+    assert res["matches"][0]["date"] == "2026-11-20"
+    assert res["matches"][0]["date_source"] == "contract_date"
+    assert res["matches"][0]["amt"] == 14_000_000
+    assert res["combined_total"] == 23_000_000
+    assert res["is_over_limit"] is True
+
+
+
 
 

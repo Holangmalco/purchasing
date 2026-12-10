@@ -14,5 +14,8 @@ dist/
 *.exe
 *.zip
 *.log
+local_tools/.notion_chrome_profile/
+local_tools/.notion_tmp_dl/
+local_tools/notion_sync_logs/
 .DS_Store
 Thumbs.db
