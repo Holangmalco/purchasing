@@ -17,13 +17,24 @@ DEFAULT_SPECIAL_PROJECTS = {
     "이기학": {"kw": ["G-LAMP", "GLAMP", "대학기초연구소"], "suffix": "(G-LAMP사업단)"},
 }
 
-SAFETY_CENTER_INFO = {
-    "pi_name": "김수동 선생님",
-    "pi_dept": "대학안전관리센터",
-    "pi_phone": "02-3408-4081",
-    "pi_email": "sudong_kim@sejong.ac.kr",
-    "pi_formatted": "김수동 선생님 / 02-3408-4081 / sudong_kim@sejong.ac.kr",
+SAFETY_CENTER_STAFF = {
+    "김수동 선생님": {
+        "pi_name": "김수동 선생님",
+        "pi_dept": "대학안전관리센터",
+        "pi_phone": "02-3408-4081",
+        "pi_email": "sudong_kim@sejong.ac.kr",
+        "pi_formatted": "김수동 선생님 / 02-3408-4081 / sudong_kim@sejong.ac.kr",
+    },
+    "김영세 선생님": {
+        "pi_name": "김영세 선생님",
+        "pi_dept": "대학안전관리센터",
+        "pi_phone": "02-3408-3564",
+        "pi_email": "ysekim@sejong.ac.kr",
+        "pi_formatted": "김영세 선생님 / 02-3408-3564 / ysekim@sejong.ac.kr",
+    },
 }
+SAFETY_CENTER_STAFF_NAMES = list(SAFETY_CENTER_STAFF.keys())
+SAFETY_CENTER_INFO = SAFETY_CENTER_STAFF["김수동 선생님"]
 
 
 def get_project_root():
@@ -91,9 +102,46 @@ def is_safety_center_case(*texts):
     clean = re.sub(r'\s+', '', combined)
     if "대학안전관리센터" in clean or "대학안전관리" in clean:
         return True
-    if ("과제담당자" in clean or "관리기관" in clean) and ("안전관리" in clean or "김수동" in clean):
+    if ("과제담당자" in clean or "관리기관" in clean) and (
+        "안전관리" in clean or "김수동" in clean or "김영세" in clean
+    ):
         return True
     return False
+
+
+def is_safety_center_staff_name(name):
+    """대학안전관리센터 등록 담당자명(김수동 선생님/김영세 선생님)인지 판별합니다."""
+    s = str(name or "").strip()
+    if not s:
+        return False
+    if s in SAFETY_CENTER_STAFF:
+        return True
+    return any(k.replace(" 선생님", "") in s for k in SAFETY_CENTER_STAFF)
+
+
+def get_safety_center_staff(selected_name=None, *texts):
+    """선택된 대학안전관리센터 담당자 정보를 반환합니다.
+
+    selected_name이 지정되지 않은 경우, 텍스트 내 '김영세'/'ysekim'/'3564' 언급이 있으면
+    김영세 선생님을 자동 선택하고, 그 외에는 기본값(김수동 선생님)을 반환합니다.
+    """
+    sel = str(selected_name or "").strip()
+    if sel:
+        if sel in SAFETY_CENTER_STAFF:
+            return dict(SAFETY_CENTER_STAFF[sel])
+        for k, info in SAFETY_CENTER_STAFF.items():
+            short_nm = k.replace(" 선생님", "")
+            if short_nm in sel or info["pi_email"].lower() in sel.lower():
+                return dict(info)
+
+    combined = " ".join([str(t or "") for t in texts]).lower()
+    if combined:
+        if "김영세" in combined or "ysekim" in combined or "3408-3564" in combined or "34083564" in combined:
+            return dict(SAFETY_CENTER_STAFF["김영세 선생님"])
+        if "김수동" in combined or "sudong_kim" in combined or "3408-4081" in combined or "34084081" in combined:
+            return dict(SAFETY_CENTER_STAFF["김수동 선생님"])
+
+    return dict(SAFETY_CENTER_INFO)
 
 
 def extract_special_project_context(raw_text):

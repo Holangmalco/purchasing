@@ -45,6 +45,7 @@ from shared_rules import (
     extract_req_no,
     extract_special_project_context,
     format_quote_amount,
+    get_safety_center_staff,
     is_safety_center_case,
     load_shared_app_config,
     normalize_currency_code,
@@ -561,8 +562,9 @@ def process_current_detail_window(default_folder_hint="구매요청"):
             )
 
         if is_safety_center_case(body_text):
-            pi_name = SAFETY_CENTER_INFO["pi_name"]
-            pi_dept = SAFETY_CENTER_INFO["pi_dept"]
+            sc_info = get_safety_center_staff(None, body_text)
+            pi_name = sc_info["pi_name"]
+            pi_dept = sc_info["pi_dept"]
 
         # 건명 추출
         subject = default_folder_hint

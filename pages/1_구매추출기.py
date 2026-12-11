@@ -34,6 +34,8 @@ from shared_rules import (
     KST,
     DEFAULT_SPECIAL_PROJECTS,
     SAFETY_CENTER_INFO,
+    SAFETY_CENTER_STAFF,
+    SAFETY_CENTER_STAFF_NAMES,
     SPLIT_PROCUREMENT_LIMIT_KRW,
     now_kst,
     today_kst,
@@ -41,6 +43,8 @@ from shared_rules import (
     sanitize_win_name,
     extract_req_no,
     is_safety_center_case,
+    is_safety_center_staff_name,
+    get_safety_center_staff,
     extract_special_project_context,
     check_special_project_affiliation as _shared_check_special_project_affiliation,
     build_recommended_folder_name,
@@ -980,10 +984,11 @@ def check_split_procurement_risk(project_no, vendor_name, vendor_biz, current_re
 # ==========================================
 # 3. 데이터 파싱 엔진
 # ==========================================
-def extract_base_info(text, extra_text=""):
+def extract_base_info(text, extra_text="", safety_staff_name=None):
     info = {
         'p_no': "⚠️ 확인 불가", 'req_no': "⚠️ 확인 불가", 'pi_name': "", 
-        'pi_dept': "", 'pi_phone': "", 'pi_formatted': "", 'prj_end': "", 'pi_email': ""
+        'pi_dept': "", 'pi_phone': "", 'pi_formatted': "", 'prj_end': "", 'pi_email': "",
+        'is_safety_center': False,
     }
     
     p_no_match = re.search(r'(\d{4}-\d{4}-\d{2})', text)
@@ -1010,13 +1015,15 @@ def extract_base_info(text, extra_text=""):
         else:
             info['pi_formatted'] = pi_match.group(1).strip()
             
-    # 💡 [특수 규칙] 과제담당자가 대학안전관리센터인 건은 문서 내 연구책임자 기재와 상관없이 강제 오버라이드
+    # 💡 [특수 규칙] 과제담당자가 대학안전관리센터인 건은 선택된 담당자(김수동/김영세 선생님)로 오버라이드
     if is_safety_center_case(text, extra_text):
-        info['pi_name'] = SAFETY_CENTER_INFO['pi_name']
-        info['pi_dept'] = SAFETY_CENTER_INFO['pi_dept']
-        info['pi_phone'] = SAFETY_CENTER_INFO['pi_phone']
-        info['pi_email'] = SAFETY_CENTER_INFO['pi_email']
-        info['pi_formatted'] = SAFETY_CENTER_INFO['pi_formatted']
+        sc_info = get_safety_center_staff(safety_staff_name, text, extra_text)
+        info['is_safety_center'] = True
+        info['pi_name'] = sc_info['pi_name']
+        info['pi_dept'] = sc_info['pi_dept']
+        info['pi_phone'] = sc_info['pi_phone']
+        info['pi_email'] = sc_info['pi_email']
+        info['pi_formatted'] = sc_info['pi_formatted']
             
     return info
 
@@ -2048,12 +2055,14 @@ def extract_contract_info(text):
             result['pi_phone'] = raw_ph
         result['pi_email'] = pi_match.group(5).strip()
 
-    # 💡 [특수 규칙] 과제담당자가 대학안전관리센터인 건은 문서 내 연구책임자 기재와 상관없이 강제 오버라이드
+    # 💡 [특수 규칙] 과제담당자가 대학안전관리센터인 건은 담당자(김수동/김영세 선생님)로 오버라이드
     if is_safety_center_case(clean_text, text):
-        result['pi_name'] = SAFETY_CENTER_INFO['pi_name']
-        result['pi_dept'] = SAFETY_CENTER_INFO['pi_dept']
-        result['pi_phone'] = SAFETY_CENTER_INFO['pi_phone']
-        result['pi_email'] = SAFETY_CENTER_INFO['pi_email']
+        sc_info = get_safety_center_staff(None, clean_text, text)
+        result['is_safety_center'] = True
+        result['pi_name'] = sc_info['pi_name']
+        result['pi_dept'] = sc_info['pi_dept']
+        result['pi_phone'] = sc_info['pi_phone']
+        result['pi_email'] = sc_info['pi_email']
         result['pi_position'] = ""
     
     # 💡 납품장소 파싱 개선: B101호, 101-1호 등 방번호 원형 보존 및 슬래시 유연화
@@ -2103,11 +2112,12 @@ def extract_contract_info(text):
     
     # 💡 사용자가 직접 입력한 메모/정보가 최우선입니다.
     # 사용자가 입력한 실사용자 정보가 없을 때만(공란일 때만) 계약관리의 연구책임자정보를 fallback으로 반영합니다.
-    # 단, 과제담당자가 대학안전관리센터인 건은 문서 내 연구책임자와 상관없이 무조건 김수동 선생님으로 강제 설정합니다.
+    # 단, 과제담당자가 대학안전관리센터인 건은 선택/감지된 안전관리센터 담당자(김수동/김영세 선생님)로 설정합니다.
     if is_safety_center_case(clean_text, text):
-        result['smart_memo']['user_name'] = SAFETY_CENTER_INFO['pi_name']
-        result['smart_memo']['user_phone'] = SAFETY_CENTER_INFO['pi_phone']
-        result['smart_memo']['user_email'] = SAFETY_CENTER_INFO['pi_email']
+        sc_info = get_safety_center_staff(result.get('pi_name'), clean_text, text)
+        result['smart_memo']['user_name'] = sc_info['pi_name']
+        result['smart_memo']['user_phone'] = sc_info['pi_phone']
+        result['smart_memo']['user_email'] = sc_info['pi_email']
     elif not result['smart_memo'].get('user_name') and result.get('pi_name'):
         pos = result.get('pi_position', '').strip()
         pos_str = f" {pos}" if pos and not result['pi_name'].endswith(pos) else ""
@@ -2784,7 +2794,9 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         cur_req_type = st.session_state.get("saved_req_type", "📦 물품")
         cur_con_type = st.session_state.get("saved_con_type", "비교견적")
         
-        b_data = extract_base_info(cur_req, cur_fin)
+        _save_req_no = extract_req_no(cur_req) or "cur"
+        _save_safety_staff = st.session_state.get(f"req_safety_staff_{_save_req_no}")
+        b_data = extract_base_info(cur_req, cur_fin, safety_staff_name=_save_safety_staff)
         if not b_data or not b_data.get('req_no'):
             return False, "구매요구번호를 찾을 수 없습니다."
             
@@ -2812,7 +2824,7 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
                 item_mgrs.append(itm['contact'])
         unique_item_mgrs = list(dict.fromkeys(item_mgrs))
         final_item_mgr = " / ".join(unique_item_mgrs) if unique_item_mgrs else "⚠️ 미기재"
-        if final_item_mgr == "⚠️ 미기재" and b_data.get('pi_name') == SAFETY_CENTER_INFO['pi_name']:
+        if final_item_mgr == "⚠️ 미기재" and (b_data.get('is_safety_center') or is_safety_center_staff_name(b_data.get('pi_name'))):
             final_item_mgr = b_data['pi_formatted']
 
         vendor_mgr_info = f"{v_rep} / {v_phn} / {v_eml}"
@@ -2880,6 +2892,9 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         st.session_state['ai_errors'] = []
         for k in ["req_in_ven", "req_in_biz", "req_in_rep", "req_in_phn", "req_in_eml", "req_acc_holder", "req_acc_num"]:
             if k in st.session_state: del st.session_state[k]
+        for k in list(st.session_state.keys()):
+            if k.startswith("req_safety_staff_"):
+                del st.session_state[k]
         if 'show_reset_warning' in st.session_state: del st.session_state['show_reset_warning']
         for k in [SESSION_REQ_KEY, SESSION_AI_KEY]:
             if k in st.session_state: del st.session_state[k]
@@ -3160,7 +3175,10 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
 
             st.stop() 
         
-        base_data = extract_base_info(raw_req, raw_fin)
+        _prelim_req_no = extract_req_no(raw_req) or "cur"
+        _safety_widget_key = f"req_safety_staff_{_prelim_req_no}"
+        _sel_safety_staff = st.session_state.get(_safety_widget_key)
+        base_data = extract_base_info(raw_req, raw_fin, safety_staff_name=_sel_safety_staff)
         
         if req_type == "📦 물품":
             item_list, is_valid = parse_goods_erp(raw_itm)
@@ -3662,8 +3680,23 @@ if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청
         with r2_c2: display_status_value("💰 구매요청액", f"{total_amt:,}원")
         with r2_c3: display_status_value("📧 연구책임자 정보", base_data['pi_formatted'])
 
-        if base_data.get('pi_name') == SAFETY_CENTER_INFO['pi_name']:
-            st.info("ℹ️ **[대학안전관리센터 건 자동 적용]** 과제담당자가 대학안전관리센터인 건으로 감지되어 연구책임자 및 실사용자 정보가 **김수동 선생님 (02-3408-4081 / sudong_kim@sejong.ac.kr)**으로 자동 설정되었습니다.")
+        if base_data.get('is_safety_center') or is_safety_center_staff_name(base_data.get('pi_name')):
+            st.session_state.setdefault(_safety_widget_key, base_data['pi_name'])
+            with st.container(border=True):
+                sc_c1, sc_c2 = st.columns([1.15, 2.35])
+                with sc_c1:
+                    st.radio(
+                        "🛡️ 대학안전관리센터 담당자 선택",
+                        SAFETY_CENTER_STAFF_NAMES,
+                        horizontal=True,
+                        key=_safety_widget_key,
+                    )
+                with sc_c2:
+                    st.info(
+                        f"ℹ️ **[대학안전관리센터 건 자동 적용]** 현재 선택: "
+                        f"**{base_data['pi_name']} ({base_data['pi_phone']} / {base_data['pi_email']})**\n\n"
+                        f"담당자를 전환하면 연구책임자·실사용자·추천 폴더명·DB 저장 정보가 즉시 반영됩니다."
+                    )
         
         st.divider()
         erp_itm_t = get_ui_text("ext_erp_items_title", "📦 ERP 품목 내역")
@@ -4045,14 +4078,21 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
                     # 2) 실사용자 정보 (물품담당자 또는 연구책임자)
                     c_unm, c_uph, c_uem = "", "", ""
                     is_cached_safety = (
-                        cached_meta.get("연구책임자_성명") == SAFETY_CENTER_INFO["pi_name"] or 
+                        is_safety_center_staff_name(cached_meta.get("연구책임자_성명")) or
                         cached_meta.get("연구책임자_학과") == SAFETY_CENTER_INFO["pi_dept"] or
                         is_safety_center_case(txt)
                     )
+                    cached_sc_info = None
                     if is_cached_safety:
-                        c_unm = SAFETY_CENTER_INFO['pi_name']
-                        c_uph = SAFETY_CENTER_INFO['pi_phone']
-                        c_uem = SAFETY_CENTER_INFO['pi_email']
+                        cached_sc_info = get_safety_center_staff(
+                            cached_meta.get("연구책임자_성명"),
+                            cached_meta.get("연구책임자정보"),
+                            cached_meta.get("물품담당자"),
+                            txt,
+                        )
+                        c_unm = cached_sc_info['pi_name']
+                        c_uph = cached_sc_info['pi_phone']
+                        c_uem = cached_sc_info['pi_email']
                     else:
                         c_mgr_str = cached_meta.get("물품담당자", "")
                         if c_mgr_str and "미기재" not in c_mgr_str and "없음" not in c_mgr_str:
@@ -4096,10 +4136,12 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
 
                     # 4) 연구책임자 학과/성명 연동 (발주서 자동 폴더 생성용)
                     if is_cached_safety:
-                        cd['pi_dept'] = SAFETY_CENTER_INFO["pi_dept"]
-                        cd['pi_name'] = SAFETY_CENTER_INFO["pi_name"]
-                        cd['pi_phone'] = SAFETY_CENTER_INFO["pi_phone"]
-                        cd['pi_email'] = SAFETY_CENTER_INFO["pi_email"]
+                        sc_apply = cached_sc_info or get_safety_center_staff(None, txt)
+                        cd['is_safety_center'] = True
+                        cd['pi_dept'] = sc_apply["pi_dept"]
+                        cd['pi_name'] = sc_apply["pi_name"]
+                        cd['pi_phone'] = sc_apply["pi_phone"]
+                        cd['pi_email'] = sc_apply["pi_email"]
                     else:
                         if not cd.get('pi_dept') and cached_meta.get("연구책임자_학과"):
                             cd['pi_dept'] = cached_meta.get("연구책임자_학과")
@@ -4174,6 +4216,10 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
                 st.session_state[f"v_rep_{i}"] = sm.get('vendor_rep', '')
                 st.session_state[f"v_ph_{i}"] = sm.get('vendor_phone', '')
                 st.session_state[f"v_em_{i}"] = v_em_c
+                if cd.get('is_safety_center') or is_safety_center_staff_name(cd.get('pi_name')):
+                    st.session_state[f"con_safety_staff_{i}"] = get_safety_center_staff(cd.get('pi_name'))['pi_name']
+                else:
+                    st.session_state.pop(f"con_safety_staff_{i}", None)
         else:
             st.warning("입력된 텍스트가 없습니다. 먼저 텍스트를 붙여넣어주세요.")
 
@@ -4206,8 +4252,43 @@ elif menu in [m_con, "🤝 구매계약분석", "구매계약분석", "🤝 구�
                     if cd.get('cached_remarks'):
                         st.info(f"💡 **[구매요청 시 비고사항]** {cd.get('cached_remarks')}")
                 
-                if cd.get('pi_name') == SAFETY_CENTER_INFO['pi_name']:
-                    st.info("ℹ️ **[대학안전관리센터 건 자동 적용]** 과제담당자가 대학안전관리센터인 건으로 감지되어 연구책임자 및 실사용자 정보가 **김수동 선생님 (02-3408-4081 / sudong_kim@sejong.ac.kr)**으로 자동 설정되었습니다.")
+                if cd.get('is_safety_center') or is_safety_center_staff_name(cd.get('pi_name')):
+                    _con_sc_key = f"con_safety_staff_{i}"
+                    _init_sc = get_safety_center_staff(cd.get('pi_name'))
+                    st.session_state.setdefault(_con_sc_key, _init_sc["pi_name"])
+
+                    def _on_con_safety_change(idx=i, sc_key=_con_sc_key):
+                        sel_sc = get_safety_center_staff(st.session_state.get(sc_key))
+                        st.session_state[f"u_nm_{idx}"] = sel_sc["pi_name"]
+                        st.session_state[f"u_ph_{idx}"] = sel_sc["pi_phone"]
+                        st.session_state[f"u_em_{idx}"] = sel_sc["pi_email"]
+                        if "multi_con_data" in st.session_state and idx < len(st.session_state["multi_con_data"]):
+                            t_cd = st.session_state["multi_con_data"][idx]
+                            t_cd["pi_dept"] = sel_sc["pi_dept"]
+                            t_cd["pi_name"] = sel_sc["pi_name"]
+                            t_cd["pi_phone"] = sel_sc["pi_phone"]
+                            t_cd["pi_email"] = sel_sc["pi_email"]
+                            t_cd.setdefault("smart_memo", {})["user_name"] = sel_sc["pi_name"]
+                            t_cd["smart_memo"]["user_phone"] = sel_sc["pi_phone"]
+                            t_cd["smart_memo"]["user_email"] = sel_sc["pi_email"]
+
+                    _cur_sc = get_safety_center_staff(st.session_state.get(_con_sc_key, cd.get('pi_name')))
+                    with st.container(border=True):
+                        csc1, csc2 = st.columns([1.15, 2.35])
+                        with csc1:
+                            st.radio(
+                                "🛡️ 대학안전관리센터 담당자 선택",
+                                SAFETY_CENTER_STAFF_NAMES,
+                                horizontal=True,
+                                key=_con_sc_key,
+                                on_change=_on_con_safety_change,
+                            )
+                        with csc2:
+                            st.info(
+                                f"ℹ️ **[대학안전관리센터 건 자동 적용]** 현재 선택: "
+                                f"**{_cur_sc['pi_name']} ({_cur_sc['pi_phone']} / {_cur_sc['pi_email']})**\n\n"
+                                f"담당자를 전환하면 아래 실사용자 정보·발주서·메일·폴더명이 즉시 바뀝니다."
+                            )
                 
                 # 💡 노션 비고란 실시간 즉시 반영 도구
                 with st.expander("⚡ 노션 비고란 메모 즉시 붙여넣기 (실사용자/업체 자동 배분)", expanded=False):

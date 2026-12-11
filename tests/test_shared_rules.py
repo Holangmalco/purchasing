@@ -11,6 +11,9 @@ from shared_rules import (
     estimate_delivery_date,
     evaluate_split_procurement_risk,
     format_quote_amount,
+    get_safety_center_staff,
+    is_safety_center_case,
+    is_safety_center_staff_name,
     is_same_vendor_record,
     is_sejong_iacf_recipient,
     is_valid_business_number,
@@ -577,6 +580,38 @@ def test_split_procurement_uses_notion_contract_date_amount_and_skips_cancelled(
     assert res["matches"][0]["amt"] == 14_000_000
     assert res["combined_total"] == 23_000_000
     assert res["is_over_limit"] is True
+
+
+def test_safety_center_two_staff_selection_and_autodetect():
+    # 1. 대학안전관리센터 감지 (김수동 / 김영세 모두 인식)
+    assert is_safety_center_case("과제담당자 대학안전관리센터") is True
+    assert is_safety_center_case("관리기관 김영세") is True
+    assert is_safety_center_case("과제담당자 김수동") is True
+    assert is_safety_center_case("컴퓨터공학과 홍길동") is False
+
+    # 2. 등록 담당자명 판별
+    assert is_safety_center_staff_name("김수동 선생님") is True
+    assert is_safety_center_staff_name("김영세 선생님") is True
+    assert is_safety_center_staff_name("홍길동") is False
+
+    # 3. 기본값(김수동 선생님) 및 명시 선택(김영세 선생님)
+    s_default = get_safety_center_staff(None, "과제담당자 대학안전관리센터")
+    assert s_default["pi_name"] == "김수동 선생님"
+    assert s_default["pi_phone"] == "02-3408-4081"
+    assert s_default["pi_email"] == "sudong_kim@sejong.ac.kr"
+
+    s_sel = get_safety_center_staff("김영세 선생님")
+    assert s_sel["pi_name"] == "김영세 선생님"
+    assert s_sel["pi_dept"] == "대학안전관리센터"
+    assert s_sel["pi_phone"] == "02-3408-3564"
+    assert s_sel["pi_email"] == "ysekim@sejong.ac.kr"
+    assert s_sel["pi_formatted"] == "김영세 선생님 / 02-3408-3564 / ysekim@sejong.ac.kr"
+
+    # 4. ERP 텍스트에 김영세/이메일/내선 언급 시 자동 선택
+    s_auto = get_safety_center_staff(None, "과제담당자 대학안전관리센터 김영세 ysekim@sejong.ac.kr")
+    assert s_auto["pi_name"] == "김영세 선생님"
+    assert s_auto["pi_phone"] == "02-3408-3564"
+
 
 
 
