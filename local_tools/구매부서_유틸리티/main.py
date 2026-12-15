@@ -529,18 +529,156 @@ try {
 '''
 
     if app_kind == "excel":
-        # 인쇄 영역(PrintArea)이 견적서의 우측(금액·비고·단가표 등)이나 하단(납기·결제·비고 등)을 잘라낸 경우
-        # 시트 전체(상·하·좌·우 4방향)의 숨김이 아닌 실제 데이터·병합셀·도형을 빠짐없이 포함하도록 자동 확장
-        expand_print_area_ps = """
+        # Excel 스마트 인쇄영역 정리·확장 헬퍼:
+        # 1) 0, -, ₩0, 수식 에러(#REF!/#DIV/0!/#N/A 등), 사용자 지정 서식 숨김값, 단독 순번(1~999)만 남은 빈 템플릿 행 무시
+        # 2) 본문에서 연속 9행 이상 / 연속 5열 이상 뚝 떨어진 의미 없는 행·열(Gap)은 자동 차단
+        # 3) 인쇄영역이 미설정이거나 하단에 빈 행이 과도하게 잡힌 시트도 실제 유효 본문만 깔끔하게 자동 트리밍
+        excel_helper_funcs_ps = r"""
+function Test-RawCellMeaningful($v) {
+    if ($null -eq $v) { return $false }
+    if ($v -is [double] -or $v -is [float] -or $v -is [decimal]) {
+        if ([double]$v -eq 0.0) { return $false }
+        return $true
+    }
+    if ($v -is [int] -or $v -is [long]) {
+        $iv = [long]$v
+        if ($iv -eq 0) { return $false }
+        if ($iv -le -2146826240 -and $iv -ge -2146826290) { return $false }
+        return $true
+    }
+    if ($v -is [bool]) { return $true }
+    $s = ([string]$v).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $false }
+    if ($s -match '^#(DIV/0!|N/A|VALUE!|REF!|NAME\?|NUM!|NULL!|CALC!|SPILL!|GETTING_DATA)$') { return $false }
+    if ($s -match '^[\s\-_=~·•.,:;/\\|￦₩$€¥£0]+$') { return $false }
+    return $true
+}
+
+function Test-DisplayTextMeaningful($ws, [int]$r, [int]$c) {
+    try {
+        $t = ([string]$ws.Cells.Item($r, $c).Text).Trim()
+        if ([string]::IsNullOrWhiteSpace($t)) { return $false }
+        if ($t -match '^#(DIV/0!|N/A|VALUE!|REF!|NAME\?|NUM!|NULL!|CALC!|SPILL!)$') { return $false }
+        if ($t -match '^[\s\-_=~·•.,:;/\\|￦₩$€¥£0]+$') { return $false }
+        return $true
+    } catch {
+        return $true
+    }
+}
+
+function Get-ScanVal($vals, [bool]$is2d, [int]$rLo, [int]$cLo, [int]$sR1, [int]$sC1, [int]$absR, [int]$absC) {
+    if ($is2d) {
+        return $vals.GetValue($rLo + ($absR - $sR1), $cLo + ($absC - $sC1))
+    }
+    if ($absR -eq $sR1 -and $absC -eq $sC1) { return $vals }
+    return $null
+}
+
+function Get-RowHidden($ws, [int]$absR, $cache) {
+    if (-not $cache.ContainsKey($absR)) {
+        $h = $false
+        try { $h = [bool]$ws.Rows.Item($absR).Hidden } catch {}
+        $cache[$absR] = $h
+    }
+    return [bool]$cache[$absR]
+}
+
+function Get-ColHidden($ws, [int]$absC, $cache) {
+    if (-not $cache.ContainsKey($absC)) {
+        $h = $false
+        try { $h = [bool]$ws.Columns.Item($absC).Hidden } catch {}
+        $cache[$absC] = $h
+    }
+    return [bool]$cache[$absC]
+}
+
+function Get-RowMeaningfulInfo($ws, $vals, [bool]$is2d, [int]$rLo, [int]$cLo, [int]$sR1, [int]$sC1, [int]$absR, [int]$cStart, [int]$cEnd, $hRowCache, $hColCache) {
+    if (Get-RowHidden $ws $absR $hRowCache) {
+        return @{ Hidden = $true; HasData = $false; MinR = $absR; MaxR = $absR; MinC = 0; MaxC = 0; Cols = @() }
+    }
+    $matchedCols = @()
+    $singleSample = ""
+    for ($c = $cStart; $c -le $cEnd; $c++) {
+        $v = Get-ScanVal $vals $is2d $rLo $cLo $sR1 $sC1 $absR $c
+        if (-not (Test-RawCellMeaningful $v)) { continue }
+        if (Get-ColHidden $ws $c $hColCache) { continue }
+        if (-not (Test-DisplayTextMeaningful $ws $absR $c)) { continue }
+        $matchedCols += $c
+        if ($matchedCols.Count -eq 1) { $singleSample = ([string]$v).Trim() }
+    }
+    if ($matchedCols.Count -eq 0) {
+        return @{ Hidden = $false; HasData = $false; MinR = $absR; MaxR = $absR; MinC = 0; MaxC = 0; Cols = @() }
+    }
+    # 빈 견적 양식에 미리 채워둔 단독 순번(예: A열에 1, 2, 3... 만 있고 품명·금액 비어있는 행)은 의미없는 행으로 간주
+    if ($matchedCols.Count -eq 1 -and ($singleSample -match '^\d{1,3}\.?$')) {
+        return @{ Hidden = $false; HasData = $false; MinR = $absR; MaxR = $absR; MinC = 0; MaxC = 0; Cols = @() }
+    }
+    $minR = $absR; $maxR = $absR
+    $minC = [int]$matchedCols[0]; $maxC = [int]$matchedCols[$matchedCols.Count - 1]
+    foreach ($mc in $matchedCols) {
+        try {
+            $cObj = $ws.Cells.Item($absR, $mc)
+            if ($cObj.MergeCells) {
+                $ma = $cObj.MergeArea
+                $mr1 = [int]$ma.Row
+                $mr2 = [int]($ma.Row + $ma.Rows.Count - 1)
+                $mc1 = [int]$ma.Column
+                $mc2 = [int]($ma.Column + $ma.Columns.Count - 1)
+                if ($mr1 -lt $minR) { $minR = $mr1 }
+                if ($mr2 -gt $maxR) { $maxR = $mr2 }
+                if ($mc1 -lt $minC) { $minC = $mc1 }
+                if ($mc2 -gt $maxC) { $maxC = $mc2 }
+            }
+        } catch {}
+    }
+    return @{ Hidden = $false; HasData = $true; MinR = $minR; MaxR = $maxR; MinC = $minC; MaxC = $maxC; Cols = $matchedCols }
+}
+
+function Get-ColMeaningfulInfo($ws, $vals, [bool]$is2d, [int]$rLo, [int]$cLo, [int]$sR1, [int]$sC1, [int]$absC, [int]$rStart, [int]$rEnd, $hRowCache, $hColCache) {
+    if (Get-ColHidden $ws $absC $hColCache) {
+        return @{ Hidden = $true; HasData = $false; MinR = 0; MaxR = 0; MinC = $absC; MaxC = $absC }
+    }
+    $matchedRows = @()
+    $minR = [int]::MaxValue; $maxR = 0; $minC = $absC; $maxC = $absC
+    for ($r = $rStart; $r -le $rEnd; $r++) {
+        $v = Get-ScanVal $vals $is2d $rLo $cLo $sR1 $sC1 $r $absC
+        if (-not (Test-RawCellMeaningful $v)) { continue }
+        if (Get-RowHidden $ws $r $hRowCache) { continue }
+        if (-not (Test-DisplayTextMeaningful $ws $r $absC)) { continue }
+        $matchedRows += $r
+        if ($r -lt $minR) { $minR = $r }
+        if ($r -gt $maxR) { $maxR = $r }
+    }
+    if ($matchedRows.Count -eq 0) {
+        return @{ Hidden = $false; HasData = $false; MinR = 0; MaxR = 0; MinC = $absC; MaxC = $absC }
+    }
+    foreach ($mr in $matchedRows) {
+        try {
+            $cObj = $ws.Cells.Item($mr, $absC)
+            if ($cObj.MergeCells) {
+                $ma = $cObj.MergeArea
+                $mr1 = [int]$ma.Row
+                $mr2 = [int]($ma.Row + $ma.Rows.Count - 1)
+                $mc1 = [int]$ma.Column
+                $mc2 = [int]($ma.Column + $ma.Columns.Count - 1)
+                if ($mr1 -lt $minR) { $minR = $mr1 }
+                if ($mr2 -gt $maxR) { $maxR = $mr2 }
+                if ($mc1 -lt $minC) { $minC = $mc1 }
+                if ($mc2 -gt $maxC) { $maxC = $mc2 }
+            }
+        } catch {}
+    }
+    return @{ Hidden = $false; HasData = $true; MinR = $minR; MaxR = $maxR; MinC = $minC; MaxC = $maxC }
+}
+"""
+        expand_print_area_ps = r"""
                     $pa = ""
                     try { $pa = [string]$ws.PageSetup.PrintArea } catch {}
-                    if (-not [string]::IsNullOrWhiteSpace($pa) -and ($pa -notlike '*,*')) {
+                    if ($pa -notlike '*,*') {
                         try {
-                            $paRange = $ws.Range($pa)
-                            $paFirstRow = [int]$paRange.Row
-                            $paLastRow = [int]($paRange.Row + $paRange.Rows.Count - 1)
-                            $paFirstCol = [int]$paRange.Column
-                            $paLastCol = [int]($paRange.Column + $paRange.Columns.Count - 1)
+                            $MAX_ROW_GAP = 8
+                            $MAX_COL_GAP = 4
+                            $hasPa = -not [string]::IsNullOrWhiteSpace($pa)
 
                             $usedRange = $ws.UsedRange
                             $uFirstRow = [int]$usedRange.Row
@@ -548,94 +686,231 @@ try {
                             $uLastRow = [int]($uFirstRow + $usedRange.Rows.Count - 1)
                             $uLastCol = [int]($uFirstCol + $usedRange.Columns.Count - 1)
 
-                            $newFirstRow = $paFirstRow
-                            $newLastRow = $paLastRow
-                            $newFirstCol = $paFirstCol
-                            $newLastCol = $paLastCol
-
-                            if ($uFirstRow -lt $paFirstRow -or $uLastRow -gt $paLastRow -or $uFirstCol -lt $paFirstCol -or $uLastCol -gt $paLastCol) {
-                                $vals = $usedRange.Value2
-                                $hiddenRowCache = @{}
-                                $hiddenColCache = @{}
-                                if ($vals -is [System.Array] -and $vals.Rank -eq 2) {
-                                    $rLo = $vals.GetLowerBound(0)
-                                    $rHi = $vals.GetUpperBound(0)
-                                    $cLo = $vals.GetLowerBound(1)
-                                    $cHi = $vals.GetUpperBound(1)
-                                    for ($ri = $rLo; $ri -le $rHi; $ri++) {
-                                        $absRow = $uFirstRow + ($ri - $rLo)
-                                        for ($ci = $cLo; $ci -le $cHi; $ci++) {
-                                            $absCol = $uFirstCol + ($ci - $cLo)
-                                            if ($absRow -ge $newFirstRow -and $absRow -le $newLastRow -and $absCol -ge $newFirstCol -and $absCol -le $newLastCol) {
-                                                continue
-                                            }
-                                            $v = $vals.GetValue($ri, $ci)
-                                            if ($v -ne $null -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
-                                                if (-not $hiddenRowCache.ContainsKey($absRow)) {
-                                                    $hR = $false
-                                                    try { $hR = [bool]$ws.Rows.Item($absRow).Hidden } catch {}
-                                                    $hiddenRowCache[$absRow] = $hR
-                                                }
-                                                if ($hiddenRowCache[$absRow]) { continue }
-                                                if (-not $hiddenColCache.ContainsKey($absCol)) {
-                                                    $hC = $false
-                                                    try { $hC = [bool]$ws.Columns.Item($absCol).Hidden } catch {}
-                                                    $hiddenColCache[$absCol] = $hC
-                                                }
-                                                if ($hiddenColCache[$absCol]) { continue }
-                                                $cMinR = $absRow; $cMaxR = $absRow; $cMinC = $absCol; $cMaxC = $absCol
-                                                try {
-                                                    $cObj = $ws.Cells.Item($absRow, $absCol)
-                                                    if ($cObj.MergeCells) {
-                                                        $ma = $cObj.MergeArea
-                                                        $cMinR = [int]$ma.Row
-                                                        $cMaxR = [int]($ma.Row + $ma.Rows.Count - 1)
-                                                        $cMinC = [int]$ma.Column
-                                                        $cMaxC = [int]($ma.Column + $ma.Columns.Count - 1)
-                                                    }
-                                                } catch {}
-                                                if ($cMinR -lt $newFirstRow) { $newFirstRow = $cMinR }
-                                                if ($cMaxR -gt $newLastRow) { $newLastRow = $cMaxR }
-                                                if ($cMinC -lt $newFirstCol) { $newFirstCol = $cMinC }
-                                                if ($cMaxC -gt $newLastCol) { $newLastCol = $cMaxC }
-                                            }
-                                        }
-                                    }
-                                } elseif ($vals -ne $null -and -not [string]::IsNullOrWhiteSpace([string]$vals)) {
-                                    if ($uFirstRow -lt $newFirstRow) { $newFirstRow = $uFirstRow }
-                                    if ($uFirstRow -gt $newLastRow) { $newLastRow = $uFirstRow }
-                                    if ($uFirstCol -lt $newFirstCol) { $newFirstCol = $uFirstCol }
-                                    if ($uFirstCol -gt $newLastCol) { $newLastCol = $uFirstCol }
-                                }
+                            $paFirstRow = 0; $paLastRow = 0; $paFirstCol = 0; $paLastCol = 0
+                            if ($hasPa) {
+                                $paRange = $ws.Range($pa)
+                                $paFirstRow = [int]$paRange.Row
+                                $paLastRow = [int]($paRange.Row + $paRange.Rows.Count - 1)
+                                $paFirstCol = [int]$paRange.Column
+                                $paLastCol = [int]($paRange.Column + $paRange.Columns.Count - 1)
+                                $sR1 = [Math]::Max(1, [Math]::Min($uFirstRow, $paFirstRow))
+                                $sR2 = [Math]::Min($uLastRow, [Math]::Max($paLastRow, $uFirstRow) + 500)
+                                $sC1 = [Math]::Max(1, [Math]::Min($uFirstCol, $paFirstCol))
+                                $sC2 = [Math]::Min($uLastCol, [Math]::Max($paLastCol, $uFirstCol) + 50)
+                            } else {
+                                $sR1 = $uFirstRow
+                                $sR2 = [Math]::Min($uLastRow, $uFirstRow + 1000)
+                                $sC1 = $uFirstCol
+                                $sC2 = [Math]::Min($uLastCol, $uFirstCol + 60)
                             }
 
-                            try {
-                                foreach ($sh in $ws.Shapes) {
-                                    try {
-                                        if ($sh.Visible -eq 0) { continue }
-                                        $shTopR = [int]$sh.TopLeftCell.Row
-                                        $shBotR = [int]$sh.BottomRightCell.Row
-                                        $shLeftC = [int]$sh.TopLeftCell.Column
-                                        $shRightC = [int]$sh.BottomRightCell.Column
-                                        if ($shTopR -lt $newFirstRow) { $newFirstRow = $shTopR }
-                                        if ($shBotR -gt $newLastRow -and $shBotR -le ($newLastRow + 25)) { $newLastRow = $shBotR }
-                                        if ($shLeftC -lt $newFirstCol) { $newFirstCol = $shLeftC }
-                                        if ($shRightC -gt $newLastCol -and $shRightC -le ($newLastCol + 15)) { $newLastCol = $shRightC }
-                                    } catch {}
-                                }
-                            } catch {}
+                            if ($sR2 -ge $sR1 -and $sC2 -ge $sC1) {
+                                $scanRange = $ws.Range($ws.Cells.Item($sR1, $sC1), $ws.Cells.Item($sR2, $sC2))
+                                $vals = $scanRange.Value2
+                                $is2d = ($vals -is [System.Array] -and $vals.Rank -eq 2)
+                                $rLo = if ($is2d) { $vals.GetLowerBound(0) } else { 0 }
+                                $cLo = if ($is2d) { $vals.GetLowerBound(1) } else { 0 }
+                                $hiddenRowCache = @{}
+                                $hiddenColCache = @{}
 
-                            if ($newFirstRow -lt $paFirstRow -or $newLastRow -gt $paLastRow -or $newFirstCol -lt $paFirstCol -or $newLastCol -gt $paLastCol) {
-                                $newPa = $ws.Range($ws.Cells.Item($newFirstRow, $newFirstCol), $ws.Cells.Item($newLastRow, $newLastCol)).Address($true, $true)
-                                $ws.PageSetup.PrintArea = $newPa
-                                [Console]::Out.WriteLine("INFO|인쇄영역 누락 자동 확장: '$($ws.Name)' ($pa -> $newPa)")
-                                [Console]::Out.Flush()
+                                $hasSeed = $false
+                                $trimmedPaBottom = $false
+                                $newFirstRow = 0; $newLastRow = 0; $newFirstCol = 0; $newLastCol = 0
+
+                                if ($hasPa) {
+                                    $hasSeed = $true
+                                    $newFirstRow = $paFirstRow
+                                    $newLastRow = $paLastRow
+                                    $newFirstCol = $paFirstCol
+                                    $newLastCol = $paLastCol
+
+                                    # 기존 인쇄영역 하단에 의미없는 빈 행/찌꺼기 행이 13행 이상 과도하게 잡힌 경우 자동 트리밍
+                                    if (($paLastRow - $paFirstRow) -gt 15) {
+                                        $lastRealInPa = 0
+                                        $scanTopPa = [Math]::Min($paLastRow, $sR2)
+                                        $paC1 = [Math]::Max($sC1, $paFirstCol)
+                                        $paC2 = [Math]::Min($sC2, $paLastCol)
+                                        for ($r = $scanTopPa; $r -ge $paFirstRow; $r--) {
+                                            $ri = Get-RowMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $r $paC1 $paC2 $hiddenRowCache $hiddenColCache
+                                            if ($ri.HasData) {
+                                                $lastRealInPa = [Math]::Max($r, [int]$ri.MaxR)
+                                                break
+                                            }
+                                        }
+                                        if ($lastRealInPa -ge $paFirstRow -and ($paLastRow - $lastRealInPa) -gt 12) {
+                                            $newLastRow = [Math]::Min($paLastRow, $lastRealInPa + 1)
+                                            $trimmedPaBottom = $true
+                                        }
+                                    }
+                                } else {
+                                    # 인쇄영역 미설정 시트: 상단 첫 본문 영역에서 왼쪽 주 클러스터를 시드로 잡아 의미없는 멀리 떨어진 행/열 차단
+                                    $seedR = 0
+                                    $seedCols = @()
+                                    $foundRows = 0
+                                    for ($r = $sR1; $r -le $sR2; $r++) {
+                                        $ri = Get-RowMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $r $sC1 $sC2 $hiddenRowCache $hiddenColCache
+                                        if ($ri.HasData) {
+                                            if ($seedR -eq 0) { $seedR = $r }
+                                            $seedCols += $ri.Cols
+                                            $foundRows++
+                                            if ($foundRows -ge 12) { break }
+                                        } elseif ($seedR -gt 0 -and ($r - $seedR) -gt 20) {
+                                            break
+                                        }
+                                    }
+                                    if ($seedR -gt 0 -and $seedCols.Count -gt 0) {
+                                        $uniqCols = @($seedCols | Sort-Object -Unique)
+                                        $clusterC1 = [int]$uniqCols[0]
+                                        $clusterC2 = [int]$uniqCols[0]
+                                        for ($ci = 1; $ci -lt $uniqCols.Count; $ci++) {
+                                            $cc = [int]$uniqCols[$ci]
+                                            if (($cc - $clusterC2) -le ($MAX_COL_GAP + 1)) {
+                                                $clusterC2 = $cc
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                        $hasSeed = $true
+                                        $newFirstRow = $seedR
+                                        $newLastRow = $seedR
+                                        $newFirstCol = $clusterC1
+                                        $newLastCol = $clusterC2
+                                    }
+                                }
+
+                                if ($hasSeed) {
+                                    # 4방향 연속성(Gap Guard) 기반 안전 확장 (최대 4패스 수렴)
+                                    for ($pass = 0; $pass -lt 4; $pass++) {
+                                        $prevR1 = $newFirstRow; $prevR2 = $newLastRow
+                                        $prevC1 = $newFirstCol; $prevC2 = $newLastCol
+
+                                        # 1) 하단 확장 (기존 인쇄영역 하단 과다 빈행을 방금 트리밍한 경우는 재확장 금지)
+                                        if (-not $trimmedPaBottom) {
+                                            $gap = 0
+                                            $cWin1 = [Math]::Max($sC1, $newFirstCol - $MAX_COL_GAP)
+                                            $cWin2 = [Math]::Min($sC2, $newLastCol + $MAX_COL_GAP)
+                                            for ($r = $newLastRow + 1; $r -le $sR2; $r++) {
+                                                $ri = Get-RowMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $r $cWin1 $cWin2 $hiddenRowCache $hiddenColCache
+                                                if ($ri.Hidden) { continue }
+                                                if ($ri.HasData) {
+                                                    if ([int]$ri.MaxR -gt $newLastRow) { $newLastRow = [int]$ri.MaxR }
+                                                    if ([int]$ri.MinC -lt $newFirstCol -and ($newFirstCol - [int]$ri.MinC) -le ($MAX_COL_GAP + 1)) { $newFirstCol = [int]$ri.MinC }
+                                                    if ([int]$ri.MaxC -gt $newLastCol -and ([int]$ri.MaxC - $newLastCol) -le ($MAX_COL_GAP + 1)) { $newLastCol = [int]$ri.MaxC }
+                                                    $cWin1 = [Math]::Max($sC1, $newFirstCol - $MAX_COL_GAP)
+                                                    $cWin2 = [Math]::Min($sC2, $newLastCol + $MAX_COL_GAP)
+                                                    $gap = 0
+                                                } else {
+                                                    $gap++
+                                                    if ($gap -gt $MAX_ROW_GAP) { break }
+                                                }
+                                            }
+                                        }
+
+                                        # 2) 상단 확장
+                                        $gap = 0
+                                        $cWin1 = [Math]::Max($sC1, $newFirstCol - $MAX_COL_GAP)
+                                        $cWin2 = [Math]::Min($sC2, $newLastCol + $MAX_COL_GAP)
+                                        for ($r = $newFirstRow - 1; $r -ge $sR1; $r--) {
+                                            $ri = Get-RowMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $r $cWin1 $cWin2 $hiddenRowCache $hiddenColCache
+                                            if ($ri.Hidden) { continue }
+                                            if ($ri.HasData) {
+                                                if ([int]$ri.MinR -lt $newFirstRow) { $newFirstRow = [int]$ri.MinR }
+                                                if ([int]$ri.MinC -lt $newFirstCol -and ($newFirstCol - [int]$ri.MinC) -le ($MAX_COL_GAP + 1)) { $newFirstCol = [int]$ri.MinC }
+                                                if ([int]$ri.MaxC -gt $newLastCol -and ([int]$ri.MaxC - $newLastCol) -le ($MAX_COL_GAP + 1)) { $newLastCol = [int]$ri.MaxC }
+                                                $gap = 0
+                                            } else {
+                                                $gap++
+                                                if ($gap -gt $MAX_ROW_GAP) { break }
+                                            }
+                                        }
+
+                                        # 3) 우측 확장 (현재 유효 행 구간 내에서만 탐색해 멀리 아래쪽 찌꺼기 열 차단)
+                                        $gap = 0
+                                        for ($c = $newLastCol + 1; $c -le $sC2; $c++) {
+                                            $ci = Get-ColMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $c $newFirstRow $newLastRow $hiddenRowCache $hiddenColCache
+                                            if ($ci.Hidden) { continue }
+                                            if ($ci.HasData) {
+                                                if ([int]$ci.MaxC -gt $newLastCol) { $newLastCol = [int]$ci.MaxC }
+                                                $gap = 0
+                                            } else {
+                                                $gap++
+                                                if ($gap -gt $MAX_COL_GAP) { break }
+                                            }
+                                        }
+
+                                        # 4) 좌측 확장
+                                        $gap = 0
+                                        for ($c = $newFirstCol - 1; $c -ge $sC1; $c--) {
+                                            $ci = Get-ColMeaningfulInfo $ws $vals $is2d $rLo $cLo $sR1 $sC1 $c $newFirstRow $newLastRow $hiddenRowCache $hiddenColCache
+                                            if ($ci.Hidden) { continue }
+                                            if ($ci.HasData) {
+                                                if ([int]$ci.MinC -lt $newFirstCol) { $newFirstCol = [int]$ci.MinC }
+                                                $gap = 0
+                                            } else {
+                                                $gap++
+                                                if ($gap -gt $MAX_COL_GAP) { break }
+                                            }
+                                        }
+
+                                        if ($newFirstRow -eq $prevR1 -and $newLastRow -eq $prevR2 -and $newFirstCol -eq $prevC1 -and $newLastCol -eq $prevC2) {
+                                            break
+                                        }
+                                    }
+
+                                    # 본문 인접 도형/도장/서명 이미지만 포함 (멀리 떨어진 떠돌이 도형 제외)
+                                    try {
+                                        foreach ($sh in $ws.Shapes) {
+                                            try {
+                                                if ($sh.Visible -eq 0) { continue }
+                                                $shTopR = [int]$sh.TopLeftCell.Row
+                                                $shBotR = [int]$sh.BottomRightCell.Row
+                                                $shLeftC = [int]$sh.TopLeftCell.Column
+                                                $shRightC = [int]$sh.BottomRightCell.Column
+                                                $nearVert = ($shTopR -le ($newLastRow + $MAX_ROW_GAP) -and $shBotR -ge ($newFirstRow - $MAX_ROW_GAP))
+                                                $nearHoriz = ($shLeftC -le ($newLastCol + $MAX_COL_GAP) -and $shRightC -ge ($newFirstCol - $MAX_COL_GAP))
+                                                if ($nearVert -and $nearHoriz) {
+                                                    if ($shTopR -lt $newFirstRow) { $newFirstRow = $shTopR }
+                                                    if ($shBotR -gt $newLastRow -and $shBotR -le ($newLastRow + 15)) { $newLastRow = $shBotR }
+                                                    if ($shLeftC -lt $newFirstCol) { $newFirstCol = $shLeftC }
+                                                    if ($shRightC -gt $newLastCol -and $shRightC -le ($newLastCol + 8)) { $newLastCol = $shRightC }
+                                                }
+                                            } catch {}
+                                        }
+                                    } catch {}
+
+                                    if (-not $hasPa) {
+                                        if ($newFirstRow -le 3) { $newFirstRow = 1 }
+                                        if ($newFirstCol -le 2) { $newFirstCol = 1 }
+                                    }
+
+                                    if ($hasPa) {
+                                        if ($newFirstRow -ne $paFirstRow -or $newLastRow -ne $paLastRow -or $newFirstCol -ne $paFirstCol -or $newLastCol -ne $paLastCol) {
+                                            $newPa = $ws.Range($ws.Cells.Item($newFirstRow, $newFirstCol), $ws.Cells.Item($newLastRow, $newLastCol)).Address($true, $true)
+                                            $ws.PageSetup.PrintArea = $newPa
+                                            if ($newFirstRow -lt $paFirstRow -or $newLastRow -gt $paLastRow -or $newFirstCol -lt $paFirstCol -or $newLastCol -gt $paLastCol) {
+                                                [Console]::Out.WriteLine("INFO|인쇄영역 누락 자동 확장: '$($ws.Name)' ($pa -> $newPa)")
+                                            } else {
+                                                [Console]::Out.WriteLine("INFO|의미없는 빈 행 자동 정리: '$($ws.Name)' ($pa -> $newPa)")
+                                            }
+                                            [Console]::Out.Flush()
+                                        }
+                                    } else {
+                                        if ($newLastRow -lt $uLastRow -or $newLastCol -lt $uLastCol -or $newFirstRow -gt $uFirstRow -or $newFirstCol -gt $uFirstCol) {
+                                            $newPa = $ws.Range($ws.Cells.Item($newFirstRow, $newFirstCol), $ws.Cells.Item($newLastRow, $newLastCol)).Address($true, $true)
+                                            $ws.PageSetup.PrintArea = $newPa
+                                            [Console]::Out.WriteLine("INFO|의미없는 빈 행/열 자동 정리: '$($ws.Name)' (UsedRange -> $newPa)")
+                                            [Console]::Out.Flush()
+                                        }
+                                    }
+                                }
                             }
                         } catch {}
                     }
 """
         fit_ps = ""
+        helper_block = ""
         if excel_fit_mode == "width":
+            helper_block = excel_helper_funcs_ps
             fit_ps = f"""
             try {{ $excel.PrintCommunication = $false }} catch {{}}
             $widthCandidates = @()
@@ -679,6 +954,7 @@ try {
             }}
 """
         elif excel_fit_mode == "sheet":
+            helper_block = excel_helper_funcs_ps
             fit_ps = f"""
             try {{ $excel.PrintCommunication = $false }} catch {{}}
             foreach ($ws in $wb.Worksheets) {{
@@ -692,7 +968,7 @@ try {
             }}
             try {{ $excel.PrintCommunication = $true }} catch {{}}
 """
-        return header + f'''$excel = $null
+        return header + helper_block + f'''$excel = $null
 $spawnedPids = @()
 try {{
     $beforePids = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
