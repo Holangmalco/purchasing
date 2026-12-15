@@ -75,6 +75,7 @@ def test_utility_ps51_batch_array_unwrapping():
     assert "인쇄영역 누락 자동 확장" in ps_w
     assert "Test-RawCellMeaningful" in ps_w
     assert "Test-DisplayTextMeaningful" in ps_w
+    assert "Test-IsQuoteFooterKeyword" in ps_w
     assert "$MAX_ROW_GAP = 8" in ps_w
     assert "$MAX_COL_GAP = 4" in ps_w
     assert "의미없는 빈 행/열 자동 정리" in ps_w

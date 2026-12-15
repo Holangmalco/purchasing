@@ -634,6 +634,14 @@ function Get-RowMeaningfulInfo($ws, $vals, [bool]$is2d, [int]$rLo, [int]$cLo, [i
     return @{ Hidden = $false; HasData = $true; MinR = $minR; MaxR = $maxR; MinC = $minC; MaxC = $maxC; Cols = $matchedCols }
 }
 
+function Test-IsQuoteFooterKeyword($v) {
+    if ($null -eq $v) { return $false }
+    $s = ([string]$v).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $false }
+    $compact = ($s -replace '\s+', '')
+    return ($compact -match '(합계|총합|총액|총계|총금액|총가격|소계|공급가|부가세|부가가치세|VAT|TOTAL|SUBTOTAL|GRANDTOTAL|비고|유효기간|납기|납품일|납품기한|결제조건|결제방법|지불조건|이하여백|계좌번호|예금주|특이사항|약관|무상보증|A/S|REMARK|TERMS|VALIDITY)')
+}
+
 function Get-ColMeaningfulInfo($ws, $vals, [bool]$is2d, [int]$rLo, [int]$cLo, [int]$sR1, [int]$sC1, [int]$absC, [int]$rStart, [int]$rEnd, $hRowCache, $hColCache) {
     if (Get-ColHidden $ws $absC $hColCache) {
         return @{ Hidden = $true; HasData = $false; MinR = 0; MaxR = 0; MinC = $absC; MaxC = $absC }
@@ -779,6 +787,49 @@ function Get-ColMeaningfulInfo($ws, $vals, [bool]$is2d, [int]$rLo, [int]$cLo, [i
                                 }
 
                                 if ($hasSeed) {
+                                    # 0단계: 양식 중간 빈 품목 행(10~30줄 공란) 아래에 있는 '총 합계/부가세/비고/유효기간/납기/이하여백' 행을 우선 확보해 절대 잘리지 않도록 보호
+                                    if (-not $trimmedPaBottom) {
+                                        $kwLookahead = if ($hasPa) { 35 } else { 120 }
+                                        $kwMaxR = [Math]::Min($sR2, $newLastRow + $kwLookahead)
+                                        $kwC1 = [Math]::Max($sC1, $newFirstCol - $MAX_COL_GAP)
+                                        $kwC2 = [Math]::Min($sC2, $newLastCol + $MAX_COL_GAP)
+                                        $lastKwRow = 0
+                                        for ($r = $newLastRow + 1; $r -le $kwMaxR; $r++) {
+                                            if (Get-RowHidden $ws $r $hiddenRowCache) { continue }
+                                            $rowHasKw = $false
+                                            $kwMinC = [int]::MaxValue; $kwMaxC = 0; $kwBotR = $r
+                                            for ($c = $kwC1; $c -le $kwC2; $c++) {
+                                                $v = Get-ScanVal $vals $is2d $rLo $cLo $sR1 $sC1 $r $c
+                                                if (-not (Test-IsQuoteFooterKeyword $v)) { continue }
+                                                if (Get-ColHidden $ws $c $hiddenColCache) { continue }
+                                                if (-not (Test-DisplayTextMeaningful $ws $r $c)) { continue }
+                                                $rowHasKw = $true
+                                                if ($c -lt $kwMinC) { $kwMinC = $c }
+                                                if ($c -gt $kwMaxC) { $kwMaxC = $c }
+                                                try {
+                                                    $cObj = $ws.Cells.Item($r, $c)
+                                                    if ($cObj.MergeCells) {
+                                                        $ma = $cObj.MergeArea
+                                                        $mr2 = [int]($ma.Row + $ma.Rows.Count - 1)
+                                                        $mc1 = [int]$ma.Column
+                                                        $mc2 = [int]($ma.Column + $ma.Columns.Count - 1)
+                                                        if ($mr2 -gt $kwBotR) { $kwBotR = $mr2 }
+                                                        if ($mc1 -lt $kwMinC) { $kwMinC = $mc1 }
+                                                        if ($mc2 -gt $kwMaxC) { $kwMaxC = $mc2 }
+                                                    }
+                                                } catch {}
+                                            }
+                                            if ($rowHasKw) {
+                                                $lastKwRow = [Math]::Max($lastKwRow, $kwBotR)
+                                                if ($kwMinC -lt $newFirstCol -and ($newFirstCol - $kwMinC) -le ($MAX_COL_GAP + 1)) { $newFirstCol = $kwMinC }
+                                                if ($kwMaxC -gt $newLastCol -and ($kwMaxC - $newLastCol) -le ($MAX_COL_GAP + 1)) { $newLastCol = $kwMaxC }
+                                            }
+                                        }
+                                        if ($lastKwRow -gt $newLastRow) {
+                                            $newLastRow = $lastKwRow
+                                        }
+                                    }
+
                                     # 4방향 연속성(Gap Guard) 기반 안전 확장 (최대 4패스 수렴)
                                     for ($pass = 0; $pass -lt 4; $pass++) {
                                         $prevR1 = $newFirstRow; $prevR2 = $newLastRow
