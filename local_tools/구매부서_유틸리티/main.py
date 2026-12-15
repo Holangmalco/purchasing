@@ -1853,7 +1853,7 @@ oLink.Save
         return False, f"바로가기 생성 중 오류: {e}"
 
 
-def show_auto_alert(title: str, message: str, auto_close_sec: int = 3):
+def show_auto_alert(title: str, message: str, auto_close_sec: int = 1):
     root = tk.Tk()
     root.title(title)
     root.attributes("-topmost", True)
@@ -1934,6 +1934,7 @@ def launch_main_gui():
             self._is_busy = False
             self._ui_queue = queue.Queue()
             self._drop_hook_ref = None
+            self._active_toast = None
 
             # 작업 옵션 변수
             self.img_merge_var = ctk.BooleanVar(value=False)
@@ -1964,6 +1965,68 @@ def launch_main_gui():
             self.after(50, self._poll_ui_queue)
             self.log("구매부서 유틸리티 준비 완료")
 
+        def _show_auto_toast(self, title: str, message: str, auto_close_ms: int = 1000):
+            """확인 클릭 없이 지정 시간(기본 1초) 후 자동으로 닫히는 완료 알림 팝업을 표시합니다."""
+            try:
+                if self._active_toast is not None and self._active_toast.winfo_exists():
+                    self._active_toast.destroy()
+            except Exception:
+                pass
+
+            toast = tk.Toplevel(self)
+            self._active_toast = toast
+            toast.title(title)
+            toast.transient(self)
+            toast.attributes("-topmost", True)
+            toast.resizable(False, False)
+            toast.configure(bg="#FFFFFF")
+
+            w, h = 380, 130
+            try:
+                self.update_idletasks()
+                px = self.winfo_rootx() + (self.winfo_width() - w) // 2
+                py = self.winfo_rooty() + (self.winfo_height() - h) // 2
+                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                px = max(20, min(px, sw - w - 20))
+                py = max(20, min(py, sh - h - 40))
+            except Exception:
+                sw, sh = toast.winfo_screenwidth(), toast.winfo_screenheight()
+                px, py = (sw - w) // 2, (sh - h) // 2
+            toast.geometry(f"{w}x{h}+{px}+{py}")
+
+            frame = tk.Frame(toast, bg="#FFFFFF", highlightbackground="#3182F6", highlightthickness=2, padx=18, pady=14)
+            frame.pack(fill=tk.BOTH, expand=True)
+
+            tk.Label(
+                frame,
+                text=f"✅ {title}",
+                font=("Malgun Gothic", 11, "bold"),
+                bg="#FFFFFF",
+                fg="#191F28",
+            ).pack(anchor="center", pady=(0, 6))
+
+            tk.Label(
+                frame,
+                text=message,
+                font=("Malgun Gothic", 10),
+                bg="#FFFFFF",
+                fg="#4E5968",
+                justify=tk.CENTER,
+                wraplength=330,
+            ).pack(expand=True)
+
+            def _close_toast(_event=None):
+                try:
+                    if toast.winfo_exists():
+                        toast.destroy()
+                except Exception:
+                    pass
+
+            toast.bind("<Button-1>", _close_toast)
+            toast.bind("<Return>", _close_toast)
+            toast.bind("<Escape>", _close_toast)
+            toast.after(max(300, int(auto_close_ms)), _close_toast)
+
         def _poll_ui_queue(self):
             """메인 Tkinter 스레드에서만 UI/로그/알림창을 안전하게 갱신 (Tcl 스레드 충돌 방지)."""
             try:
@@ -1979,10 +2042,11 @@ def launch_main_gui():
                         self._set_busy(False)
                         if img_ok_cnt > 0 or doc_ok_cnt > 0:
                             winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                            msg_done = "PDF 변환이 완료되었습니다."
                             if doc_fail_cnt > 0:
-                                msg_done += f"\n(실패 {doc_fail_cnt}건은 하단 처리 내역을 확인하세요.)"
-                            messagebox.showinfo("완료", msg_done)
+                                msg_done = f"PDF 변환이 완료되었습니다.\n(실패 {doc_fail_cnt}건은 하단 처리 내역을 확인하세요.)"
+                                messagebox.showwarning("일부 실패", msg_done)
+                            else:
+                                self._show_auto_toast("완료", "PDF 변환이 완료되었습니다.", auto_close_ms=1000)
                         else:
                             winsound.MessageBeep(winsound.MB_ICONHAND)
                             messagebox.showwarning("변환 실패", "변환된 PDF가 없습니다.\n하단 처리 내역을 확인하세요.")
@@ -1996,7 +2060,7 @@ def launch_main_gui():
                         self._set_busy(False)
                         if level == "info":
                             winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                            messagebox.showinfo(title, msg)
+                            self._show_auto_toast(title, msg, auto_close_ms=1000)
                         elif level == "warn":
                             winsound.MessageBeep(winsound.MB_ICONHAND)
                             messagebox.showwarning(title, msg)
@@ -2568,11 +2632,11 @@ def launch_main_gui():
                 for old_n, new_n in all_res:
                     self.log(f"   • {old_n} -> {new_n}")
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("복구 완료", f"총 {len(all_res)}개 파일/폴더명이 복구되었습니다.")
+                self._show_auto_toast("복구 완료", f"총 {len(all_res)}개 파일/폴더명이 복구되었습니다.", auto_close_ms=1000)
             else:
                 self.log(f"✨ [확인] 선택한 항목이 이미 정상이거나 복구 대상이 없습니다.")
                 winsound.MessageBeep(winsound.MB_ICONINFORMATION)
-                messagebox.showinfo("확인", "깨진 파일명이 없거나 이미 정상입니다.")
+                self._show_auto_toast("확인", "깨진 파일명이 없거나 이미 정상입니다.", auto_close_ms=1000)
 
         def _set_busy(self, busy: bool, label: str = "변환 중..."):
             self._is_busy = busy
@@ -2813,7 +2877,7 @@ def launch_main_gui():
             ok, msg = register_context_menu()
             if ok:
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("우클릭 등록", msg)
+                self._show_auto_toast("우클릭 등록", msg, auto_close_ms=1000)
                 self.log(f"✨ {msg}")
             else:
                 winsound.MessageBeep(winsound.MB_ICONHAND)
@@ -2824,7 +2888,7 @@ def launch_main_gui():
             ok, msg = unregister_context_menu()
             if ok:
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("우클릭 삭제", msg)
+                self._show_auto_toast("우클릭 삭제", msg, auto_close_ms=1000)
                 self.log(f"🗑️ {msg}")
             else:
                 winsound.MessageBeep(winsound.MB_ICONHAND)
@@ -2835,7 +2899,7 @@ def launch_main_gui():
             ok, msg = create_desktop_shortcut()
             if ok:
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                messagebox.showinfo("바로가기", msg)
+                self._show_auto_toast("바로가기", msg, auto_close_ms=1000)
                 self.log(f"📌 {msg}")
             else:
                 winsound.MessageBeep(winsound.MB_ICONHAND)
@@ -2879,7 +2943,7 @@ def main():
         else:
             msg = "선택하신 항목의 파일명이 이미 정상입니다."
 
-        show_auto_alert(APP_TITLE, msg, auto_close_sec=3)
+        show_auto_alert(APP_TITLE, msg, auto_close_sec=1)
     else:
         launch_main_gui()
 
