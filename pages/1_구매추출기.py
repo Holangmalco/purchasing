@@ -158,6 +158,7 @@ DEFAULT_APP_CONFIG = {
     "menu_extractor": "💰 구매추출기",
     "menu_contract": "🤝 구매계약분석",
     "menu_history": "🕒 분석내역 불러오기",
+    "menu_expense": "📊 지출결의서 엑셀정리",
     "admin_pin": "1234",
     # 2. 구매추출기 화면
     "ext_main_title": "💰 구매추출기",
@@ -2653,7 +2654,8 @@ with st.sidebar:
     m_ext = get_ui_text("menu_extractor", "💰 구매추출기")
     m_con = get_ui_text("menu_contract", "🤝 구매계약분석")
     m_his = get_ui_text("menu_history", "🕒 분석내역 불러오기")
-    base_menus = [m_ext, m_con, m_his]
+    m_exp = get_ui_text("menu_expense", "📊 지출결의서 엑셀정리")
+    base_menus = [m_ext, m_con, m_his, m_exp]
     if st.session_state.get("is_admin_auth", False):
         base_menus.append("⚙️ 관리자 설정")
 
@@ -2666,6 +2668,8 @@ with st.sidebar:
             st.session_state["main_menu"] = m_con
         elif target in ["🕒 분석내용 불러오기", "🕒 분석내역 불러오기", "분석내역 불러오기", m_his]:
             st.session_state["main_menu"] = m_his
+        elif target in ["📊 지출결의서 엑셀정리", "지출결의서 엑셀정리", m_exp]:
+            st.session_state["main_menu"] = m_exp
         elif target == "⚙️ 관리자 설정":
             st.session_state["main_menu"] = "⚙️ 관리자 설정"
         
@@ -2693,6 +2697,7 @@ with st.sidebar:
 m_ext = get_ui_text("menu_extractor", "💰 구매추출기")
 m_con = get_ui_text("menu_contract", "🤝 구매계약분석")
 m_his = get_ui_text("menu_history", "🕒 분석내역 불러오기")
+m_exp = get_ui_text("menu_expense", "📊 지출결의서 엑셀정리")
 if menu in [m_ext, "💰 구매추출기", "구매추출기", "📋 구매요청 분석"]:
     ext_t = get_ui_text("ext_main_title", "💰 구매추출기")
     render_top_header(ext_t)
@@ -4767,6 +4772,12 @@ elif menu in [m_his, "🕒 분석내역 불러오기", "분석내역 불러오�
                     st.success(f"✅ [{target_req}] 건이 로컬 캐시 및 구글 시트에서 삭제되었습니다!")
                     time.sleep(1)
                     st.rerun()
+
+# ----------------- [3.5 지출결의서 PDF → 엑셀 정리] -----------------
+elif menu in [m_exp, "📊 지출결의서 엑셀정리", "지출결의서 엑셀정리"]:
+    render_top_header(m_exp)
+    from expense_ui import render_expense_converter_page
+    render_expense_converter_page()
 
 # ----------------- [4. 관리자 설정 화면] -----------------
 elif menu == "⚙️ 관리자 설정":

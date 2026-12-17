@@ -67,5 +67,6 @@
       "suffix": "(G-LAMP사업단)"
     }
   },
-  "menu_history": "🕒 분석내역 불러오기"
+  "menu_history": "🕒 분석내역 불러오기",
+  "menu_expense": "📊 지출결의서 엑셀정리"
 }

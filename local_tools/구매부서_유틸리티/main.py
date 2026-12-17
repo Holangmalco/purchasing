@@ -34,6 +34,17 @@ import customtkinter as ctk
 from PIL import Image, ImageOps, ImageDraw, ImageFont
 import pypdfium2 as pdfium
 
+# 프로젝트 루트(c:\dev\purchasing)의 공통 지출결의서 변환 엔진 연결
+_UTIL_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(_UTIL_DIR))
+if not getattr(sys, "frozen", False) and _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+try:
+    import expense_converter as _expense_conv
+except Exception:
+    _expense_conv = None
+
 APP_TITLE = "구매부서 유틸리티"
 REG_SHELL_NAME = "PurchasingDeptUtility"
 MENU_LABEL = "[구매부서 유틸리티] 파일명 복구"
@@ -1755,6 +1766,125 @@ def compress_pdf(pdf_path: str, dpi: int = 150, quality: int = 75) -> tuple[bool
         return False, "", f"PDF 압축 중 오류: {e}"
 
 
+def _sanitize_excel_filename(name: str) -> str:
+    return "".join(ch if ch not in r'\/:*?"<>|' else "_" for ch in name).strip()
+
+
+def convert_expense_pdfs_to_excel(
+    pdf_paths: list[str],
+    template_path: str | None = None,
+    merge_by_code: bool = False,
+    sort_by_date: bool = True,
+    on_log=None,
+) -> tuple[bool, list[str], int, str]:
+    """세종대 산학협력단 지출결의서 PDF들을 파싱·검증하여 비목별 엑셀 양식으로 저장합니다."""
+    if _expense_conv is None:
+        return False, [], len(pdf_paths), "expense_converter 모듈을 불러올 수 없습니다. (pdfplumber/openpyxl 설치 확인 필요)"
+
+    valid_pdfs = [p for p in pdf_paths if os.path.isfile(p) and p.lower().endswith(".pdf")]
+    if not valid_pdfs:
+        return False, [], 0, "처리할 지출결의서 PDF 파일이 없습니다."
+
+    def _emit(msg: str):
+        if on_log is not None:
+            on_log(msg)
+
+    from io import BytesIO
+    import openpyxl
+
+    exec_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    search_dirs = [os.path.dirname(valid_pdfs[0]), exec_dir]
+    template_bytes, template_label = _expense_conv.resolve_template_bytes(
+        template_path if (template_path and os.path.isfile(template_path)) else None,
+        search_dirs=search_dirs,
+    )
+    _emit(f"📑 적용 엑셀 양식: {template_label}")
+
+    wb_meta = openpyxl.load_workbook(BytesIO(template_bytes), read_only=True, data_only=True)
+    _, name_to_code = _expense_conv.load_budget_code_map(wb_meta)
+    wb_meta.close()
+    code_to_name = {code: name for name, code in name_to_code.items()}
+
+    parsed_pairs = []
+    fail_cnt = 0
+
+    for pf in valid_pdfs:
+        fname = os.path.basename(pf)
+        try:
+            parsed = _expense_conv.parse_exp_pdf_detailed(pf, name_to_code=name_to_code)
+            if not parsed.items:
+                raise ValueError("PDF에서 '지급명세서' 내역을 찾지 못했습니다.")
+            assert (
+                parsed.calc_total == parsed.pdf_total
+            ), f"합계 불일치! PDF:{parsed.pdf_total:,}원 vs 추출:{parsed.calc_total:,}원"
+
+            parsed_pairs.append((pf, parsed))
+            b_name = code_to_name.get(parsed.budget_code, "미분류") if parsed.budget_code else "미분류"
+            code_txt = f"{b_name}({parsed.budget_code})" if parsed.budget_code else "미분류"
+            slip_cnt = sum(1 for it in parsed.items if it.vendor_source == "card_slip")
+            _emit(
+                f"   • [{fname}] 비목: {code_txt} | {len(parsed.items)}건 | "
+                f"합계: {parsed.calc_total:,}원 (검증 OK, 카드전표 대조 {slip_cnt}/{len(parsed.items)}건)"
+            )
+            for w in parsed.warnings:
+                _emit(f"     ⚠️ {w}")
+        except Exception as exc:
+            fail_cnt += 1
+            _emit(f"   ❌ [{fname}] {exc}")
+
+    if not parsed_pairs:
+        return False, [], fail_cnt, "엑셀로 변환된 지출결의서가 없습니다.\n하단 처리 내역을 확인하세요."
+
+    created_files: list[str] = []
+    try:
+        if merge_by_code:
+            base_dir = os.path.dirname(parsed_pairs[0][0])
+            merged_map = _expense_conv.merge_parsed_by_budget_code(
+                [p for _, p in parsed_pairs], sort_by_date=sort_by_date
+            )
+            for code, group_parsed in merged_map.items():
+                b_name = code_to_name.get(code, "미분류") if code else "미분류"
+                out_name = _sanitize_excel_filename(f"지출내역_{b_name}_{code or '미분류'}.xlsx")
+                out_path = get_unique_filename(os.path.join(base_dir, out_name))
+                wb = _expense_conv.write_items_to_workbook(
+                    BytesIO(template_bytes),
+                    group_parsed.budget_code,
+                    group_parsed.items,
+                    expected_total=group_parsed.pdf_total,
+                    verify_total=True,
+                )
+                wb.save(out_path)
+                created_files.append(out_path)
+                _emit(
+                    f"   -> 저장(취합): {os.path.basename(out_path)} "
+                    f"({len(group_parsed.items)}건, 합계 {group_parsed.calc_total:,}원)"
+                )
+        else:
+            for pf, parsed in parsed_pairs:
+                p_dir = os.path.dirname(pf)
+                stem = repair_name(os.path.splitext(os.path.basename(pf))[0])
+                b_name = code_to_name.get(parsed.budget_code, "미분류") if parsed.budget_code else "미분류"
+                out_name = _sanitize_excel_filename(f"{stem}_{b_name}.xlsx")
+                out_path = get_unique_filename(os.path.join(p_dir, out_name))
+                wb = _expense_conv.write_items_to_workbook(
+                    BytesIO(template_bytes),
+                    parsed.budget_code,
+                    parsed.items,
+                    expected_total=parsed.pdf_total,
+                    verify_total=True,
+                )
+                wb.save(out_path)
+                created_files.append(out_path)
+                _emit(f"   -> 저장: {os.path.basename(out_path)}")
+    except Exception as exc:
+        return False, created_files, fail_cnt + 1, f"엑셀 파일 저장 중 오류: {exc}"
+
+    summary = f"총 {len(created_files)}개의 지출내역 엑셀 파일이 생성되었습니다."
+    if fail_cnt > 0:
+        summary += f"\n(실패/불일치 {fail_cnt}건은 하단 처리 내역을 확인하세요.)"
+    return True, created_files, fail_cnt, summary
+
+
 # =========================================================================
 # 윈도우 우클릭 메뉴 및 바로가기 관련 함수
 # =========================================================================
@@ -1977,8 +2107,8 @@ def launch_main_gui():
         def __init__(self):
             super().__init__()
             self.title(APP_TITLE)
-            self.geometry("900x700")
-            self.minsize(820, 620)
+            self.geometry("920x740")
+            self.minsize(840, 680)
             self.configure(fg_color="#F8F9FA")
 
             self.current_mode = "conv"
@@ -1995,6 +2125,10 @@ def launch_main_gui():
             self.compress_level_var = ctk.StringVar(value="보통 (150 DPI)")
             self.rotate_angle_var = ctk.StringVar(value="90° ↻")
             self.repair_fallback_var = ctk.BooleanVar(value=True)
+            self.expense_template_path = ""
+            self.expense_template_label_var = ctk.StringVar(value="자동 탐색 / 기본 양식")
+            self.expense_merge_var = ctk.BooleanVar(value=False)
+            self.expense_sort_var = ctk.BooleanVar(value=True)
 
             # 2열 그리드 레이아웃
             self.grid_columnconfigure(0, weight=0, minsize=220)
@@ -2170,7 +2304,7 @@ def launch_main_gui():
                     self.sidebar,
                     text=label,
                     font=("Segoe UI", 14),
-                    height=36,
+                    height=34,
                     corner_radius=8,
                     anchor="w",
                     fg_color="transparent",
@@ -2181,20 +2315,44 @@ def launch_main_gui():
                 btn.pack(fill="x", padx=10, pady=2)
                 self.nav_buttons[key] = btn
 
-            # 섹션 2: 파일명 복구
+            # 섹션 2: 업무 자동화 (지출결의서)
+            lbl_sec_exp = ctk.CTkLabel(
+                self.sidebar,
+                text="업무 자동화",
+                font=("Segoe UI", 13, "bold"),
+                text_color="#8B95A1"
+            )
+            lbl_sec_exp.pack(anchor="w", padx=18, pady=(10, 4))
+
+            btn_expense = ctk.CTkButton(
+                self.sidebar,
+                text="📊  지출결의서 엑셀정리",
+                font=("Segoe UI", 14),
+                height=34,
+                corner_radius=8,
+                anchor="w",
+                fg_color="transparent",
+                text_color="#4E5968",
+                hover_color="#F2F4F6",
+                command=lambda: self.set_mode("expense")
+            )
+            btn_expense.pack(fill="x", padx=10, pady=2)
+            self.nav_buttons["expense"] = btn_expense
+
+            # 섹션 3: 파일명 복구
             lbl_sec2 = ctk.CTkLabel(
                 self.sidebar,
                 text="파일명 복구",
                 font=("Segoe UI", 13, "bold"),
                 text_color="#8B95A1"
             )
-            lbl_sec2.pack(anchor="w", padx=18, pady=(12, 4))
+            lbl_sec2.pack(anchor="w", padx=18, pady=(10, 4))
 
             btn_fixer = ctk.CTkButton(
                 self.sidebar,
                 text="🛠️  자소 분리 복구",
                 font=("Segoe UI", 14),
-                height=36,
+                height=34,
                 corner_radius=8,
                 anchor="w",
                 fg_color="transparent",
@@ -2538,7 +2696,77 @@ def launch_main_gui():
             )
             lbl_repair_info.pack(side="left", padx=(0, 14), pady=10)
 
-            # (7) 한글 복구 옵션
+            # (7) 지출결의서 엑셀정리 옵션
+            self.opt_expense = ctk.CTkFrame(self.options_card, fg_color="transparent")
+            exp_row1 = ctk.CTkFrame(self.opt_expense, fg_color="transparent")
+            exp_row1.pack(fill="x", padx=14, pady=(8, 4))
+
+            ctk.CTkLabel(
+                exp_row1,
+                text="엑셀 양식:",
+                font=("Segoe UI", 13, "bold"),
+                text_color="#191F28"
+            ).pack(side="left", padx=(0, 6))
+
+            self.lbl_exp_tpl = ctk.CTkLabel(
+                exp_row1,
+                textvariable=self.expense_template_label_var,
+                font=("Segoe UI", 12),
+                text_color="#4E5968",
+                anchor="w"
+            )
+            self.lbl_exp_tpl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+            ctk.CTkButton(
+                exp_row1,
+                text="양식 선택",
+                font=("Segoe UI", 12, "bold"),
+                width=78,
+                height=26,
+                corner_radius=6,
+                fg_color="#E8F3FF",
+                text_color="#1B64DA",
+                hover_color="#D4E8FC",
+                command=self._on_pick_expense_template
+            ).pack(side="left", padx=(0, 4))
+
+            ctk.CTkButton(
+                exp_row1,
+                text="기본값",
+                font=("Segoe UI", 12),
+                width=56,
+                height=26,
+                corner_radius=6,
+                fg_color="#F2F4F6",
+                text_color="#6B7684",
+                hover_color="#E5E8EB",
+                command=self._on_reset_expense_template
+            ).pack(side="left")
+
+            exp_row2 = ctk.CTkFrame(self.opt_expense, fg_color="transparent")
+            exp_row2.pack(fill="x", padx=14, pady=(2, 8))
+
+            self.sw_exp_merge = ctk.CTkSwitch(
+                exp_row2,
+                text="동일 비목코드 합치기",
+                variable=self.expense_merge_var,
+                font=("Segoe UI", 13, "bold"),
+                text_color="#191F28",
+                progress_color="#3182F6"
+            )
+            self.sw_exp_merge.pack(side="left", padx=(0, 16))
+
+            self.sw_exp_sort = ctk.CTkSwitch(
+                exp_row2,
+                text="비목 취합 시 증빙일자순 정렬",
+                variable=self.expense_sort_var,
+                font=("Segoe UI", 13),
+                text_color="#4E5968",
+                progress_color="#3182F6"
+            )
+            self.sw_exp_sort.pack(side="left")
+
+            # (8) 한글 복구 옵션
             self.opt_fixer = ctk.CTkFrame(self.options_card, fg_color="transparent")
             lbl_fixer_info = ctk.CTkLabel(
                 self.opt_fixer,
@@ -2574,6 +2802,7 @@ def launch_main_gui():
             self.opt_compress.pack_forget()
             self.opt_rotate.pack_forget()
             self.opt_repair.pack_forget()
+            self.opt_expense.pack_forget()
             self.opt_fixer.pack_forget()
             self.btn_pick_folder.pack_forget()
 
@@ -2619,6 +2848,14 @@ def launch_main_gui():
                 self.lbl_drop_title.configure(text="복구하거나 잠금 해제할 PDF를 여기에 놓으세요")
                 self.btn_pick_primary.configure(text="파일 선택")
                 self.opt_repair.pack(fill="x")
+            elif mode == "expense":
+                self.lbl_mode_title.configure(text="지출결의서 엑셀 정리")
+                self.lbl_mode_desc.configure(text="지출결의서 PDF 지급명세서 ➔ 비목별 엑셀 양식 자동 생성 (카드전표 대조·합계 검증)")
+                self.lbl_drop_icon.configure(text="📊")
+                self.lbl_drop_title.configure(text="지출결의서 PDF 파일 또는 폴더를 여기에 놓으세요")
+                self.btn_pick_primary.configure(text="PDF 선택")
+                self.btn_pick_folder.pack(side="left", padx=4)
+                self.opt_expense.pack(fill="x")
             elif mode == "fixer":
                 self.lbl_mode_title.configure(text="파일명 복구")
                 self.lbl_mode_desc.configure(text="맥북(NFD) 자소 분리 및 인코딩 깨짐 복구")
@@ -2666,10 +2903,28 @@ def launch_main_gui():
                 files = filedialog.askopenfilenames(title="PDF 선택", filetypes=flt)
                 if files: self.handle_pdf_items(files)
 
+        def _on_pick_expense_template(self):
+            path = filedialog.askopenfilename(
+                title="기존 엑셀 양식 선택 (.xlsx)",
+                filetypes=[("Excel 양식", "*.xlsx"), ("모든 파일", "*.*")]
+            )
+            if path:
+                self.expense_template_path = path
+                self.expense_template_label_var.set(os.path.basename(path))
+                self.log(f"📑 엑셀 양식 지정됨: {os.path.basename(path)}")
+
+        def _on_reset_expense_template(self):
+            self.expense_template_path = ""
+            self.expense_template_label_var.set("자동 탐색 / 기본 양식")
+            self.log("📑 엑셀 양식이 기본값(자동 탐색)으로 초기화되었습니다.")
+
         def _on_pick_folder(self):
             folder = filedialog.askdirectory(title="폴더 선택")
             if folder:
-                self.handle_fixer_items([folder], "폴더 선택")
+                if self.current_mode == "expense":
+                    self.handle_pdf_items([folder])
+                else:
+                    self.handle_fixer_items([folder], "폴더 선택")
 
         def handle_fixer_items(self, item_list, source_label="선택"):
             all_res = []
@@ -2693,8 +2948,11 @@ def launch_main_gui():
             self._is_busy = busy
             if busy:
                 self.btn_pick_primary.configure(state="disabled", text=label)
+                self.btn_pick_folder.configure(state="disabled")
             else:
-                self.btn_pick_primary.configure(state="normal", text="파일 선택")
+                default_lbl = "PDF 선택" if self.current_mode == "expense" else "파일 선택"
+                self.btn_pick_primary.configure(state="normal", text=default_lbl)
+                self.btn_pick_folder.configure(state="normal")
 
         def handle_pdf_items(self, item_list):
             if self._is_busy:
@@ -2923,6 +3181,58 @@ def launch_main_gui():
                         self._ui_queue.put(("job_done", "err", "오류", f"PDF 복구 중 오류가 발생했습니다:\n{ex}"))
 
                 threading.Thread(target=_repair_worker, daemon=True).start()
+
+            elif mode == "expense":
+                # 직접 드롭한 .xlsx 파일만 엑셀 양식으로 자동 지정 (폴더 내 기존 결과 파일 오탐 방지)
+                dropped_xlsx = [
+                    it for it in item_list
+                    if os.path.isfile(it)
+                    and it.lower().endswith(".xlsx")
+                    and not os.path.basename(it).startswith("~$")
+                ]
+                if dropped_xlsx:
+                    self.expense_template_path = dropped_xlsx[0]
+                    self.expense_template_label_var.set(os.path.basename(dropped_xlsx[0]))
+                    self.log(f"📑 드롭된 엑셀 양식 자동 적용: {os.path.basename(dropped_xlsx[0])}")
+
+                pdf_files = sorted(
+                    p for p in paths
+                    if p.lower().endswith(".pdf") and not os.path.basename(p).startswith("~$")
+                )
+                if not pdf_files:
+                    if dropped_xlsx:
+                        self.log("💡 엑셀 양식이 설정되었습니다. 이제 지출결의서 PDF 파일 또는 폴더를 놓아주세요.")
+                    else:
+                        self.log("⚠️ 처리할 지출결의서 PDF 파일이 없습니다.")
+                        messagebox.showwarning("PDF 확인", "지출결의서 PDF 파일 또는 PDF가 들어있는 폴더를 선택해 주세요.")
+                    return
+
+                tpl_path = self.expense_template_path or None
+                merge_flag = self.expense_merge_var.get()
+                sort_flag = self.expense_sort_var.get()
+                self._set_busy(True, "정리 중...")
+
+                def _expense_worker():
+                    try:
+                        self._ui_queue.put(("log", f"📊 지출결의서 PDF → 엑셀 정리 시작 ({len(pdf_files)}개)..."))
+                        ok, created, fail_cnt, msg = convert_expense_pdfs_to_excel(
+                            pdf_files,
+                            template_path=tpl_path,
+                            merge_by_code=merge_flag,
+                            sort_by_date=sort_flag,
+                            on_log=lambda m: self._ui_queue.put(("log", m)),
+                        )
+                        if ok:
+                            level = "warn" if fail_cnt > 0 else "info"
+                            title = "일부 실패" if fail_cnt > 0 else "완료"
+                            self._ui_queue.put(("job_done", level, title, msg))
+                        else:
+                            self._ui_queue.put(("job_done", "warn", "처리 불가", msg))
+                    except Exception as ex:
+                        self._ui_queue.put(("log", f"❌ 지출결의서 정리 중 예외: {ex}"))
+                        self._ui_queue.put(("job_done", "err", "오류", f"지출결의서 정리 중 오류가 발생했습니다:\n{ex}"))
+
+                threading.Thread(target=_expense_worker, daemon=True).start()
 
         def _on_register_menu(self):
             ok, msg = register_context_menu()

@@ -2,6 +2,7 @@ streamlit
 pandas
 openpyxl
 xlsxwriter
+pdfplumber
 python-dotenv
 google-genai
 docxtpl
